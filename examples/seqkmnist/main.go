@@ -13,9 +13,16 @@
 // for choosing hyperparameters without the test split) and, with --bench,
 // writes a bench.Result measured one image per call on one thread, so it can be
 // compared with scripts/research/seqlab.py on the same machine.
+//
+// With --seq it reads scripts/kws/prepare.py's feature sequences instead
+// (standard Speech Commands keyword spotting: 98 frames of 40 log-mel
+// bands, 12 classes), scores valid.seq as the validation split and the
+// official test set as the test split, so it races scripts/kws/baselines.py
+// on the same inputs.
 package main
 
 import (
+	"bufio"
 	"compress/gzip"
 	"context"
 	"encoding/binary"
@@ -79,6 +86,13 @@ type settings struct {
 	// Cols groups this many adjacent image columns into one step (28/Cols
 	// steps of 28*Cols pixels); zero means one column per step.
 	Cols int `json:"cols,omitempty"`
+	// Seq reads scripts/kws/prepare.py's COIMSEQ1 files (train.seq,
+	// valid.seq, test.seq) from DataDir instead of the KMNIST IDX files;
+	// valid.seq is then the validation split. Width and Classes come from
+	// the files: the features of one frame and the number of labels.
+	Seq     bool `json:"seq,omitempty"`
+	Width   int  `json:"width,omitempty"`
+	Classes int  `json:"classes,omitempty"`
 	// Warmup is the fraction of all updates spent on the linear learning-rate
 	// warmup before the cosine decay; zero keeps the default 0.3.
 	Warmup float64 `json:"warmup,omitempty"`
@@ -178,6 +192,26 @@ type settings struct {
 // columns is the number of image columns fed per step.
 func (s settings) columns() int { return max(s.Cols, 1) }
 
+// frameWidth is the number of values in one frame: one image column of
+// side pixels, or one feature frame of a --seq file.
+func (s settings) frameWidth() int {
+	if s.Width > 0 {
+		return s.Width
+	}
+	return side
+}
+
+// numClasses is the number of labels.
+func (s settings) numClasses() int {
+	if s.Classes > 0 {
+		return s.Classes
+	}
+	return classes
+}
+
+// inputSize is the number of values fed per step.
+func (s settings) inputSize() int { return s.frameWidth() * s.columns() }
+
 type report struct {
 	Settings   settings `json:"settings"`
 	Parameters int64    `json:"parameters"`
@@ -207,7 +241,8 @@ type checkpoint struct {
 
 func main() {
 	var s settings
-	flag.StringVar(&s.DataDir, "data-dir", "", "directory with the official KMNIST IDX gzip files")
+	flag.StringVar(&s.DataDir, "data-dir", "", "directory with the official KMNIST IDX gzip files (or, with --seq, train.seq, valid.seq and test.seq)")
+	flag.BoolVar(&s.Seq, "seq", false, "read scripts/kws/prepare.py's COIMSEQ1 feature files from --data-dir; valid.seq is the validation split")
 	flag.IntVar(&s.Nodes, "nodes", 512, "core nodes")
 	flag.IntVar(&s.InputNodes, "input-nodes", 128, "nodes receiving the encoded column (the first ones)")
 	flag.IntVar(&s.ReadoutNodes, "readout-nodes", 128, "nodes read by the classifier (the last ones)")
@@ -225,7 +260,7 @@ func main() {
 	flag.StringVar(&s.GateSquash, "gate-squash", "", `with --gate, "softsign" squashes the gate without an exponential (dynamics.GateCurrentSoftsign); "state" adds a learnable per-neuron voltage term to the sigmoid gate (dynamics.GateCurrentState), initialized to zero`)
 	flag.StringVar(&s.Activation, "activation", "", "core activation: tanh (default), softsign or softplus")
 	flag.Float64Var(&s.Warmup, "warmup", 0, "fraction of updates spent on the linear learning-rate warmup; 0 keeps 0.3")
-	flag.IntVar(&s.Cols, "cols", 0, "adjacent image columns fed per step (28/cols steps); 0 means 1")
+	flag.IntVar(&s.Cols, "cols", 0, "adjacent image columns (or --seq frames) fed per step; must divide the steps; 0 means 1")
 	flag.StringVar(&s.Store, "store", "", "connectome.Save subgraph store whose edges replace the random topology (--nodes and --in-degree are then ignored)")
 	flag.StringVar(&s.Tie, "tie", "", `with --store, tie the core weights, biases and time constants by annotated cell type: "type", or "type-shuffled" for the same labels permuted across nodes`)
 	flag.StringVar(&s.Rewire, "rewire", "", `with --store, train on a null model of its edges: "in-degree" keeps each target's in-degree, "swap" keeps every in- and out-degree, "uniform" keeps only the edge count`)
@@ -312,12 +347,22 @@ func runLoaded(s settings, loadPath, benchPath, machine string, fast bool, prune
 	if err != nil {
 		return fmt.Errorf("%s: %w", loadPath, err)
 	}
-	if in := snapshot.Config.InputSize; in > side && in%side == 0 {
-		s.Cols = in / side
+	if s.Seq {
+		w, _, err := seqShape(filepath.Join(s.DataDir, "test.seq"))
+		if err != nil {
+			return err
+		}
+		s.Width = w
 	}
-	testX, testY, err := readSplit(s.DataDir, "t10k", s.TestCount, s.columns())
+	if in := snapshot.Config.InputSize; in > s.frameWidth() && in%s.frameWidth() == 0 {
+		s.Cols = in / s.frameWidth()
+	}
+	testX, testY, err := readData(&s, "test", s.TestCount)
 	if err != nil {
 		return err
+	}
+	if snapshot.Config.InputSize != s.inputSize() || snapshot.Config.OutputSize != s.numClasses() {
+		return fmt.Errorf("%s reads %d values per step into %d classes, the data has %d and %d", loadPath, snapshot.Config.InputSize, snapshot.Config.OutputSize, s.inputSize(), s.numClasses())
 	}
 	tr, err := learning.RestoreTrainer(snapshot)
 	if err != nil {
@@ -341,12 +386,8 @@ func runLoaded(s settings, loadPath, benchPath, machine string, fast bool, prune
 		label := "fast predict"
 		if prune > 0 {
 			label = fmt.Sprintf("fast predict pruned %g (%d of %d core edges)", prune, fp.CoreEdges(), len(snapshot.Config.Dynamics.Sources))
-			if s.ValCount > 0 {
-				trainX, trainY, err := readSplit(s.DataDir, "train", s.TrainCount, s.columns())
-				if err != nil {
-					return err
-				}
-				_, valX, _, valY, err := holdOut(trainX, trainY, s.ValCount)
+			if s.ValCount > 0 || s.Seq {
+				valX, valY, err := validation(&s)
 				if err != nil {
 					return err
 				}
@@ -443,8 +484,11 @@ func run(s settings, reportPath, benchPath, savePath, checkpointPath, machine st
 	if err := checkGateSquash(s); err != nil {
 		return err
 	}
-	if s.Cols < 0 || side%s.columns() != 0 {
+	if s.Cols < 0 || (!s.Seq && side%s.columns() != 0) {
 		return fmt.Errorf("--cols must divide %d", side)
+	}
+	if s.Seq && s.ValCount != 0 {
+		return errors.New("--seq scores valid.seq as the validation split; drop --val-count")
 	}
 	if !s.Dale {
 		s.Inhibitory = 0
@@ -489,15 +533,21 @@ func run(s settings, reportPath, benchPath, savePath, checkpointPath, machine st
 	if err := checkChemistry(s); err != nil {
 		return err
 	}
-	trainX, trainY, err := readSplit(s.DataDir, "train", s.TrainCount, s.columns())
+	trainX, trainY, err := readData(&s, "train", s.TrainCount)
 	if err != nil {
 		return err
 	}
-	testX, testY, err := readSplit(s.DataDir, "t10k", s.TestCount, s.columns())
+	testX, testY, err := readData(&s, "test", s.TestCount)
 	if err != nil {
 		return err
 	}
-	trainX, valX, trainY, valY, err := holdOut(trainX, trainY, s.ValCount)
+	var valX [][][]float64
+	var valY []int
+	if s.Seq {
+		valX, valY, err = readData(&s, "valid", math.MaxInt)
+	} else {
+		trainX, valX, trainY, valY, err = holdOut(trainX, trainY, s.ValCount)
+	}
 	if err != nil {
 		return err
 	}
@@ -562,7 +612,7 @@ func run(s settings, reportPath, benchPath, savePath, checkpointPath, machine st
 			for i := range inputs {
 				k := order[b+i]
 				inputs[i] = trainX[k]
-				targets[i] = oneHot(trainY[k])
+				targets[i] = oneHot(trainY[k], s.numClasses())
 			}
 			results, err := tr.StepBatch(ctx, inputs, targets, s.Workers)
 			if err != nil {
@@ -666,8 +716,8 @@ func build(s settings, topo *topology) (learning.Config, learning.Parameters, in
 	}
 	cfg := learning.Config{
 		Dynamics:     dynamics.Config{Nodes: s.Nodes, Sources: sources, Targets: targets, DT: 1, Activation: activation(s)},
-		InputSize:    side * s.columns(),
-		OutputSize:   classes,
+		InputSize:    s.inputSize(),
+		OutputSize:   s.numClasses(),
 		InputNodes:   inputNodes,
 		ReadoutNodes: readoutNodes,
 	}
@@ -678,7 +728,7 @@ func build(s settings, topo *topology) (learning.Config, learning.Parameters, in
 		}
 		return v
 	}
-	readout := make([]float64, s.ReadoutNodes*classes)
+	readout := make([]float64, s.ReadoutNodes*s.numClasses())
 	bound := 1 / math.Sqrt(float64(s.ReadoutNodes))
 	for i := range readout {
 		readout[i] = (2*rng.Float64() - 1) * bound
@@ -695,7 +745,7 @@ func build(s settings, topo *topology) (learning.Config, learning.Parameters, in
 	}
 	p := learning.Parameters{
 		Core:    dynamics.Parameters{Weights: weights, Bias: make([]float64, s.Nodes), LogTau: logTau},
-		Encoder: normal(side*s.columns()*s.InputNodes, 1/math.Sqrt(float64(side*s.columns()))),
+		Encoder: normal(s.inputSize()*s.InputNodes, 1/math.Sqrt(float64(s.inputSize()))),
 		Readout: readout,
 	}
 	// The optional mechanisms draw from their own streams, so turning one on
@@ -901,8 +951,8 @@ func buildChemistry(s settings) (*dynamics.Chemistry, []float64, []float64, []fl
 	return c, release, gain, offset
 }
 
-func oneHot(label int) []float64 {
-	v := make([]float64, classes)
+func oneHot(label, n int) []float64 {
+	v := make([]float64, n)
 	v[label] = 1
 	return v
 }
@@ -980,7 +1030,7 @@ func measure(ctx context.Context, tr *learning.Trainer, fp *learning.FastPredict
 	runtime.GOMAXPROCS(1)
 	samples := min(2000, len(xs))
 	predict := tr.Predict
-	model, notes := modelName(s), []string{"one image per call (28 column steps); peak RSS covers this process (training too unless --load)"}
+	model, notes := modelName(s), []string{fmt.Sprintf("one sequence per call (%d steps of %d values); peak RSS covers this process (training too unless --load)", len(xs[0]), s.inputSize())}
 	if fp != nil {
 		predict = fp.Predict
 		model += "-fast32"
@@ -1006,7 +1056,7 @@ func measure(ctx context.Context, tr *learning.Trainer, fp *learning.FastPredict
 	result := bench.Result{
 		SchemaVersion: bench.SchemaVersion, Framework: "coimnet",
 		Model: model,
-		Task:  "kmnist-t10k-column-sequence", Split: fmt.Sprintf("first:%d", len(xs)),
+		Task:  benchTask(s), Split: fmt.Sprintf("first:%d", len(xs)),
 		Host:       bench.CurrentHost(machine, ""),
 		Parameters: parameters,
 		Trainable:  trainable,
@@ -1033,6 +1083,16 @@ func schedule(s settings, steps int) *learning.Schedule {
 		warmup = uint64(float64(steps) * s.Warmup)
 	}
 	return &learning.Schedule{Kind: learning.ScheduleCosine, WarmupUpdates: warmup, DecayUpdates: uint64(steps) - warmup, FinalFactor: 1e-3}
+}
+
+// benchTask names the benchmark task: column-sequential KMNIST, or with
+// --seq the test.seq of the data directory, which scripts/kws/latency.py
+// names the same way.
+func benchTask(s settings) string {
+	if s.Seq {
+		return "coimseq-" + filepath.Base(filepath.Clean(s.DataDir)) + "-test"
+	}
+	return "kmnist-t10k-column-sequence"
 }
 
 func modelName(s settings) string {
@@ -1168,6 +1228,115 @@ func writeNew(path string, v any) error {
 		return err
 	}
 	return f.Close()
+}
+
+// readData reads the first limit sequences of a split: "train", "valid" or
+// "test". Without --seq it reads the KMNIST IDX files ("test" is t10k);
+// with --seq it reads <split>.seq and records its frame width and class
+// count in s.
+func readData(s *settings, split string, limit int) ([][][]float64, []int, error) {
+	if !s.Seq {
+		if split == "test" {
+			split = "t10k"
+		}
+		return readSplit(s.DataDir, split, limit, s.columns())
+	}
+	xs, ys, width, n, err := readSeq(filepath.Join(s.DataDir, split+".seq"), limit, s.columns())
+	if err != nil {
+		return nil, nil, err
+	}
+	if (s.Width != 0 && s.Width != width) || (s.Classes != 0 && s.Classes != n) {
+		return nil, nil, fmt.Errorf("%s.seq has %d values per frame and %d classes, the other splits %d and %d", split, width, n, s.Width, s.Classes)
+	}
+	s.Width, s.Classes = width, n
+	return xs, ys, nil
+}
+
+// validation reads the validation split: valid.seq with --seq, otherwise
+// the last ValCount training images.
+func validation(s *settings) ([][][]float64, []int, error) {
+	if s.Seq {
+		return readData(s, "valid", math.MaxInt)
+	}
+	trainX, trainY, err := readData(s, "train", s.TrainCount)
+	if err != nil {
+		return nil, nil, err
+	}
+	_, valX, _, valY, err := holdOut(trainX, trainY, s.ValCount)
+	return valX, valY, err
+}
+
+// seqShape returns a COIMSEQ1 file's frame width and class count.
+func seqShape(path string) (width, classes int, err error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return 0, 0, err
+	}
+	defer f.Close()
+	h, err := seqHeader(f, path)
+	if err != nil {
+		return 0, 0, err
+	}
+	return int(h[2]), int(h[3]), nil
+}
+
+func seqHeader(r io.Reader, path string) ([4]uint32, error) {
+	var magic [8]byte
+	var h [4]uint32
+	if _, err := io.ReadFull(r, magic[:]); err != nil || string(magic[:]) != "COIMSEQ1" {
+		return h, fmt.Errorf("%s is not a COIMSEQ1 file", path)
+	}
+	if err := binary.Read(r, binary.LittleEndian, &h); err != nil {
+		return h, fmt.Errorf("%s: %w", path, err)
+	}
+	return h, nil
+}
+
+// readSeq reads the first limit sequences of a COIMSEQ1 file (written by
+// scripts/kws/prepare.py): the magic "COIMSEQ1", little-endian uint32
+// count, steps, width and classes, int32 labels[count], then float32
+// features[count][steps][width]. Step t of a returned sequence holds frames
+// t*cols..t*cols+cols-1 one after another, so cols must divide steps.
+func readSeq(path string, limit, cols int) (xs [][][]float64, ys []int, width, classes int, err error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, nil, 0, 0, err
+	}
+	defer f.Close()
+	h, err := seqHeader(f, path)
+	if err != nil {
+		return nil, nil, 0, 0, err
+	}
+	count, steps, width, classes := int(h[0]), int(h[1]), int(h[2]), int(h[3])
+	if steps == 0 || width == 0 || classes == 0 || steps%cols != 0 {
+		return nil, nil, 0, 0, fmt.Errorf("%s: %d steps of %d values into %d classes; --cols %d must divide the steps", path, steps, width, classes, cols)
+	}
+	labels := make([]int32, count)
+	if err := binary.Read(f, binary.LittleEndian, labels); err != nil {
+		return nil, nil, 0, 0, fmt.Errorf("%s labels: %w", path, err)
+	}
+	n := min(limit, count)
+	r := bufio.NewReaderSize(f, 1<<20)
+	frame := make([]float32, steps*width)
+	xs, ys = make([][][]float64, n), make([]int, n)
+	for i := range n {
+		if err := binary.Read(r, binary.LittleEndian, frame); err != nil {
+			return nil, nil, 0, 0, fmt.Errorf("%s sequence %d: %w", path, i, err)
+		}
+		if labels[i] < 0 || int(labels[i]) >= classes {
+			return nil, nil, 0, 0, fmt.Errorf("%s: label %d of sequence %d is outside [0, %d)", path, labels[i], i, classes)
+		}
+		xs[i] = make([][]float64, steps/cols)
+		for t := range xs[i] {
+			v := make([]float64, width*cols)
+			for j := range v {
+				v[j] = float64(frame[t*width*cols+j])
+			}
+			xs[i][t] = v
+		}
+		ys[i] = int(labels[i])
+	}
+	return xs, ys, width, classes, nil
 }
 
 // holdOut splits the last n images off as the validation split. The
