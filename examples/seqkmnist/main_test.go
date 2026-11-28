@@ -1,7 +1,9 @@
 package main
 
 import (
+	"bytes"
 	"compress/gzip"
+	"encoding/binary"
 	"encoding/json"
 	"math"
 	"os"
@@ -122,6 +124,58 @@ func TestReadSplitGroupsColumns(t *testing.T) {
 				}
 			}
 		}
+	}
+}
+
+// writeSeq writes a COIMSEQ1 file in scripts/kws/prepare.py's layout.
+func writeSeq(t *testing.T, path string, steps, width, classes int, labels []int32, features []float32) {
+	t.Helper()
+	var b bytes.Buffer
+	b.WriteString("COIMSEQ1")
+	for _, v := range []any{[4]uint32{uint32(len(labels)), uint32(steps), uint32(width), uint32(classes)}, labels, features} {
+		if err := binary.Write(&b, binary.LittleEndian, v); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(path, b.Bytes(), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestReadSeqGroupsFrames(t *testing.T) {
+	const steps, width = 6, 3
+	path := filepath.Join(t.TempDir(), "x.seq")
+	features := make([]float32, 2*steps*width)
+	for i := range features {
+		features[i] = float32(i)
+	}
+	writeSeq(t, path, steps, width, 4, []int32{3, 1}, features)
+	for _, cols := range []int{1, 2, 3} {
+		xs, ys, w, n, err := readSeq(path, 5, cols)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if w != width || n != 4 || !slices.Equal(ys, []int{3, 1}) || len(xs) != 2 || len(xs[1]) != steps/cols {
+			t.Fatalf("cols %d: width %d, classes %d, labels %v, %d sequences of %d steps", cols, w, n, ys, len(xs), len(xs[1]))
+		}
+		for step, v := range xs[1] {
+			for j, got := range v {
+				// Sequence 1 starts at steps*width; step holds frames step*cols...
+				if want := float64(steps*width + step*cols*width + j); got != want {
+					t.Fatalf("cols %d: step %d value %d = %v, want %v", cols, step, j, got, want)
+				}
+			}
+		}
+	}
+	if xs, _, _, _, err := readSeq(path, 1, 1); err != nil || len(xs) != 1 {
+		t.Fatalf("limit 1: %d sequences, %v", len(xs), err)
+	}
+	if _, _, _, _, err := readSeq(path, 2, 4); err == nil {
+		t.Fatal("--cols 4 accepted for 6 steps")
+	}
+	writeSeq(t, path, steps, width, 4, []int32{4}, features[:steps*width])
+	if _, _, _, _, err := readSeq(path, 1, 1); err == nil {
+		t.Fatal("label 4 accepted with 4 classes")
 	}
 }
 

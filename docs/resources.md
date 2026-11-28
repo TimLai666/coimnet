@@ -73,6 +73,12 @@
 
 `learning.Network.CompileFastPredictPruned(p, drop)` 會在編譯時略去 |有效權重| 最小的 `drop` 比例核心邊（權重 float32 為 0 的邊 `Infer32` 一律不加總），加總的工作量隨保留的邊數下降。剪過的是不同的模型，準確率要另外量測：`seqkmnist --load CKPT --fast-predict --prune 0.25 --val-count N` 會印出驗證集與測試集準確率，以及和未剪模型的 argmax 一致數；加上 `--bench` 時模型名稱標上剪掉的邊數，參數量也扣掉它們。
 
+## 標準語音關鍵字比賽的流程（2026-11-28）
+
+之前的語音結果用的是我們自己的特徵（每筆 28 步、28 個 uint8 值），沒辦法和論文上的模型直接比。`scripts/kws/` 改用標準做法：Speech Commands v2 的 12 類、官方切分清單、另外發布的 v0.02 測試集、40 個 log-mel 頻帶 × 98 幀。我們的模型用 `seqkmnist --seq` 讀同一份檔案，對手是 BC-ResNet-1、DS-CNN-S、GRU、LSTM，延遲在 ONNX Runtime 單執行緒一次一筆量。做法與指令見 [scripts/kws/README.md](../scripts/kws/README.md)。
+
+雲端 4 核 Xeon 只用來確認流程能跑：每個對手訓練 1 個 epoch 都能學（驗證集 39%–80%），ONNX Runtime 單筆延遲 BC-ResNet-1 0.45 ms、DS-CNN 0.37 ms、GRU h80 與 LSTM h80 約 0.18 ms。ONNX Runtime 的 GRU 比之前拿來比的 PyTorch GRU 快很多，而 98 步的輸入會讓我們的模型每筆多做約 3.5 倍的步數，所以延遲要在 ubuntu-1 用這套流程重新比，之前 28 步的勝負不能沿用。
+
 ## KMNIST 部署後邊用邊學對決（2026-10-18）
 
 雲端 VM 單執行緒，3 個初始值。新類別情境（預先訓練只看 5 類）中，CoImNet 逐筆梯度更新學完後測試 57.9%，PyTorch MLP 逐筆 SGD 52.5%；圖片反相情境 PyTorch 略好（反相測試 16.0% 對 13.3%）。CoImNet 局部可塑性兩個情境都沒有幫助。消融顯示新類別的差距主要來自有效學習率，兩邊各自挑過學習率後打平（54.7% 對 54.9%）。每次更新 CoImNet 約 3.8 ms、PyTorch 約 0.6 ms；`learning.Individual` 路徑的預測 2.9 ms。證據與重跑命令見 [online-kmnist-20261018](../evidence/online-kmnist-20261018/README.md)。
