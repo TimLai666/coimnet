@@ -2,19 +2,21 @@ package dynamics
 
 import "math"
 
-// stepSigmoidTanhSSE runs stepSigmoidTanh's update (without the voltage gate
-// term) four neurons at a time with SSE2, which every amd64 processor has.
+// stepSigmoidSSE runs stepSigmoid's update (without the voltage gate term)
+// four neurons at a time with SSE2, which every amd64 processor has; softsign
+// nonzero selects the softsign activation over tanh.
 // n is a multiple of 4 and every pointer addresses at least n values. It
 // performs the same float32 operations in the same order as the Go loop, so
 // the results are bit-identical.
 //
 //go:noescape
-func stepSigmoidTanhSSE(drive, v, y, bias, gain, gb, alpha *float32, k *[sseConstants][4]uint32, n int)
+func stepSigmoidSSE(drive, v, y, bias, gain, gb, alpha *float32, k *[sseConstants][4]uint32, n, softsign int)
 
 const haveSSEStep = true
 
-// sseConstants is the number of four-lane constants stepSigmoidTanhSSE reads;
-// their order is the one infer32_amd64.s addresses by offset.
+// sseConstants is the number of four-lane constants stepSigmoidSSE reads;
+// their order is the one infer32_amd64.s addresses by offset (abs at 0, one
+// at 208).
 const sseConstants = 29
 
 var sseTable = func() (t [sseConstants][4]uint32) {

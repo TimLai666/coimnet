@@ -183,3 +183,54 @@ func TestPruneSmallestDropsTheSmallestMagnitudes(t *testing.T) {
 		t.Fatal("pruneSmallest changed its input")
 	}
 }
+
+// BenchmarkFastPredictSpeech is the speech recipe end to end: 28 inputs per
+// step into 77 input nodes, 416 nodes with 54 in-edges, sigmoid gate,
+// softsign, 339 readout nodes, 10 outputs, 28 steps.
+func BenchmarkFastPredictSpeech(b *testing.B) {
+	const nodes, degree, inputs, outputs, steps, inputNodes = 416, 54, 28, 10, 28, 77
+	rnd := rand.New(rand.NewPCG(3, 4))
+	c := Config{Dynamics: dynamics.Config{Nodes: nodes, DT: 1, Activation: "softsign", Gate: dynamics.GateCurrent}, InputSize: inputs, OutputSize: outputs}
+	for target := range nodes {
+		for _, src := range rnd.Perm(nodes)[:degree] {
+			c.Dynamics.Sources = append(c.Dynamics.Sources, src)
+			c.Dynamics.Targets = append(c.Dynamics.Targets, target)
+		}
+	}
+	for i := range inputNodes {
+		c.InputNodes = append(c.InputNodes, i)
+	}
+	for i := inputNodes; i < nodes; i++ {
+		c.ReadoutNodes = append(c.ReadoutNodes, i)
+	}
+	n, err := NewNetwork(c)
+	if err != nil {
+		b.Fatal(err)
+	}
+	e := len(c.Dynamics.Sources)
+	p := Parameters{Core: dynamics.Parameters{Weights: make([]float64, e), Bias: make([]float64, nodes), LogTau: make([]float64, nodes), GateGain: make([]float64, nodes), GateBias: make([]float64, nodes)},
+		Encoder: make([]float64, inputs*inputNodes), Readout: make([]float64, len(c.ReadoutNodes)*outputs)}
+	for _, w := range [][]float64{p.Core.Weights, p.Encoder, p.Readout} {
+		for i := range w {
+			w[i] = rnd.NormFloat64() * .2
+		}
+	}
+	fp, err := n.CompileFastPredict(p)
+	if err != nil {
+		b.Fatal(err)
+	}
+	x := make([][]float64, steps)
+	for t := range x {
+		x[t] = make([]float64, inputs)
+		for i := range x[t] {
+			x[t][i] = rnd.NormFloat64()
+		}
+	}
+	ctx := context.Background()
+	b.ReportAllocs()
+	for b.Loop() {
+		if _, err := fp.Predict(ctx, x); err != nil {
+			b.Fatal(err)
+		}
+	}
+}

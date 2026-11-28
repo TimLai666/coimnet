@@ -984,7 +984,7 @@ func measure(ctx context.Context, tr *learning.Trainer, fp *learning.FastPredict
 	if fp != nil {
 		predict = fp.Predict
 		model += "-fast32"
-		notes = append(notes, "learning.FastPredictor: float32 core (dynamics.Infer32), Insyra float32 encoder and readout without a tape")
+		notes = append(notes, "learning.FastPredictor: float32 core (dynamics.Infer32), float32 encoder and readout loops without a tape")
 	}
 	snapshot := tr.Snapshot()
 	parameters := bench.CountParameters(snapshot.Parameters)

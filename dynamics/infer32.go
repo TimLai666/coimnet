@@ -30,7 +30,7 @@ type Infer32 struct {
 	// sigmoid selects the sigmoid gate (GateCurrent, GateCurrentState) over
 	// the softsign one; tanh selects the tanh activation over softsign.
 	sigmoid, tanh bool
-	// noSIMD keeps stepSigmoidTanh on the Go loop; tests set it to compare
+	// noSIMD keeps stepSigmoid on the Go loop; tests set it to compare
 	// the SSE path with it.
 	noSIMD bool
 	v, y   []float32
@@ -271,11 +271,11 @@ func (f *Infer32) step() int {
 	return bad
 }
 
-// stepGeneral is step for the sigmoid gates or the tanh activation, both
-// computed in float32 (sigmoid32, tanh32).
+// stepGeneral is step for the sigmoid gates (stepSigmoid) or for the softsign
+// gate with the tanh activation, computed in float32 (tanh32).
 func (f *Infer32) stepGeneral() int {
-	if f.sigmoid && f.tanh {
-		return f.stepSigmoidTanh()
+	if f.sigmoid {
+		return f.stepSigmoid()
 	}
 	n := f.n
 	drive, v, y, bias, gain, gb, alpha := f.drive[:n], f.v[:n], f.y[:n], f.bias[:n], f.gain[:n], f.gbias[:n], f.alpha[:n]
@@ -283,15 +283,7 @@ func (f *Infer32) stepGeneral() int {
 	for i, x := range drive {
 		d := x + bias[i]
 		z := gain[i]*d + gb[i]
-		if f.gstate != nil {
-			z += f.gstate[i] * v[i]
-		}
-		var a float32
-		if f.sigmoid {
-			a = 2 * alpha[i] * sigmoid32(z)
-		} else {
-			a = alpha[i] * (1 + z/(1+abs32(z)))
-		}
+		a := alpha[i] * (1 + z/(1+abs32(z)))
 		if a > 1 {
 			a = 1
 		}
@@ -305,13 +297,13 @@ func (f *Infer32) stepGeneral() int {
 	return bad
 }
 
-// stepSigmoidTanh is stepGeneral for a sigmoid gate with the tanh
-// activation, the speech recipe, with sigmoid32 and tanh32 written out in the
-// loop: the compiler does not inline them, and the calls keep neighbouring
-// neurons from overlapping. On amd64, without the voltage gate term, it runs
-// the bulk of the neurons four at a time through stepSigmoidTanhSSE, which is
-// bit-identical to this loop.
-func (f *Infer32) stepSigmoidTanh() int {
+// stepSigmoid is stepGeneral for the sigmoid gates, with sigmoid32 and the
+// activation (tanhRational or softsign) written out in the loop: the compiler
+// does not inline them, and the calls keep neighbouring neurons from
+// overlapping. On amd64, without the voltage gate term, it runs the bulk of
+// the neurons four at a time through stepSigmoidSSE, which is bit-identical
+// to this loop.
+func (f *Infer32) stepSigmoid() int {
 	n := f.n
 	drive, v, y, bias, gain, gb, alpha := f.drive[:n], f.v[:n], f.y[:n], f.bias[:n], f.gain[:n], f.gbias[:n], f.alpha[:n]
 	gstate := f.gstate
@@ -321,7 +313,11 @@ func (f *Infer32) stepSigmoidTanh() int {
 	start := 0
 	if haveSSEStep && gstate == nil && !f.noSIMD && n >= 4 {
 		start = n &^ 3
-		stepSigmoidTanhSSE(&drive[0], &v[0], &y[0], &bias[0], &gain[0], &gb[0], &alpha[0], &sseTable, start)
+		soft := 1
+		if f.tanh {
+			soft = 0
+		}
+		stepSigmoidSSE(&drive[0], &v[0], &y[0], &bias[0], &gain[0], &gb[0], &alpha[0], &sseTable, start, soft)
 	}
 	bad := -1
 	for i := range start {
@@ -347,7 +343,11 @@ func (f *Infer32) stepSigmoidTanh() int {
 		}
 		nv := v[i] + a*(d-v[i])
 		v[i] = nv
-		y[i] = tanhRational(nv)
+		if f.tanh {
+			y[i] = tanhRational(nv)
+		} else {
+			y[i] = nv / (1 + abs32(nv))
+		}
 		if bad < 0 && nv-nv != 0 {
 			bad = i
 		}

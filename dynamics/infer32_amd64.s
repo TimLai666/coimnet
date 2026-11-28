@@ -1,8 +1,8 @@
 #include "textflag.h"
 
-// func stepSigmoidTanhSSE(drive, v, y, bias, gain, gb, alpha *float32, k *[29][4]uint32, n int)
-// Each line mirrors one float32 operation of stepSigmoidTanh, in its order.
-TEXT ·stepSigmoidTanhSSE(SB), NOSPLIT, $0-72
+// func stepSigmoidSSE(drive, v, y, bias, gain, gb, alpha *float32, k *[29][4]uint32, n, softsign int)
+// Each line mirrors one float32 operation of stepSigmoid, in its order.
+TEXT ·stepSigmoidSSE(SB), NOSPLIT, $0-80
 	MOVQ drive+0(FP), DI
 	MOVQ v+8(FP), R8
 	MOVQ y+16(FP), R9
@@ -12,6 +12,7 @@ TEXT ·stepSigmoidTanhSSE(SB), NOSPLIT, $0-72
 	MOVQ alpha+48(FP), R13
 	MOVQ k+56(FP), CX
 	MOVQ n+64(FP), DX
+	MOVQ softsign+72(FP), R14
 	SHLQ $2, DX
 	XORQ SI, SI
 	CMPQ SI, DX
@@ -108,6 +109,8 @@ loop:
 	MULPS X14, X2
 	ADDPS X2, X1
 	MOVUPS X1, (R8)(SI*1)
+	TESTQ R14, R14
+	JNZ softsign
 	// tanh: x = max(min(nv, clamp), -clamp)
 	MOVAPS X1, X3
 	MOVUPS 256(CX), X15
@@ -157,8 +160,20 @@ loop:
 	ADDPS X8, X7
 	DIVPS X7, X6
 	MOVUPS X6, (R9)(SI*1)
+next:
 	ADDQ $16, SI
 	CMPQ SI, DX
 	JLT loop
 done:
 	RET
+softsign:
+	// y = nv / (1 + |nv|)
+	MOVAPS X1, X3
+	MOVUPS 0(CX), X15
+	ANDPS X15, X3
+	MOVUPS 208(CX), X15
+	ADDPS X15, X3
+	MOVAPS X1, X6
+	DIVPS X3, X6
+	MOVUPS X6, (R9)(SI*1)
+	JMP next
