@@ -7,15 +7,15 @@ import (
 	"math"
 	"slices"
 
-	"github.com/HazelnutParadise/insyra/nn"
 	"github.com/TimLai666/coimnet/dynamics"
 )
 
 // FastPredictor is an opt-in float32 prediction path for a last-step network
 // whose core is an undelayed gated continuous core (any gate) with the
-// softsign or tanh activation and no chemistry. The encoder and readout stay Insyra
-// float32 products with no tape; the core runs dynamics.Infer32. Its logits
-// differ from Network.Predict by float32 rounding in the core, so it is meant
+// softsign or tanh activation and no chemistry. The encoder and readout are
+// float32 loops with no tape (each sum in input order) and the core runs
+// dynamics.Infer32. Its logits differ from Network.Predict by float32
+// rounding and the core's approximations, so it is meant
 // for latency measurement and deployment, not as the reference result.
 //
 // A FastPredictor reuses its buffers and is not safe for concurrent use; build
@@ -24,9 +24,13 @@ type FastPredictor struct {
 	inputSize, outputSize int
 	inputNodes            []int
 	readoutNodes          []int
-	encoder, readout      *nn.Tensor
-	core                  *dynamics.Infer32
-	x, row, initial, sel  []float32
+	// encoder is [inputSize][width] and readout [len(readoutNodes)][outputSize],
+	// row-major float32; Predict multiplies them with plain loops so a call
+	// allocates only its result.
+	encoder, readout     []float32
+	width                int
+	core                 *dynamics.Infer32
+	enc, row, initial, h []float32
 }
 
 // CompileFastPredict packs p for FastPredictor. It refuses networks that the
@@ -73,11 +77,11 @@ func (n *Network) CompileFastPredictPruned(p Parameters, drop float64) (*FastPre
 		return nil, err
 	}
 	width := inputWidth(n.config)
-	encoder, err := tensor([]int{n.config.InputSize, width}, p.Encoder)
+	encoder, err := float32Matrix([]int{n.config.InputSize, width}, p.Encoder)
 	if err != nil {
 		return nil, fmt.Errorf("encoder: %w", err)
 	}
-	readout, err := tensor([]int{len(n.config.ReadoutNodes), n.config.OutputSize}, p.Readout)
+	readout, err := float32Matrix([]int{len(n.config.ReadoutNodes), n.config.OutputSize}, p.Readout)
 	if err != nil {
 		return nil, fmt.Errorf("readout: %w", err)
 	}
@@ -85,9 +89,19 @@ func (n *Network) CompileFastPredictPruned(p Parameters, drop float64) (*FastPre
 	return &FastPredictor{
 		inputSize: n.config.InputSize, outputSize: n.config.OutputSize,
 		inputNodes: append([]int(nil), n.config.InputNodes...), readoutNodes: append([]int(nil), n.config.ReadoutNodes...),
-		encoder: encoder, readout: readout, core: f,
-		row: make([]float32, nodes), initial: make([]float32, nodes), sel: make([]float32, len(n.config.ReadoutNodes)),
+		encoder: encoder, readout: readout, width: width, core: f,
+		enc: make([]float32, width), row: make([]float32, nodes), initial: make([]float32, nodes), h: make([]float32, n.config.OutputSize),
 	}, nil
+}
+
+// float32Matrix validates values against shape like tensor and returns them
+// as float32.
+func float32Matrix(shape []int, values []float64) ([]float32, error) {
+	t, err := tensor(shape, values)
+	if err != nil {
+		return nil, err
+	}
+	return t.Float32Data()
 }
 
 // CoreEdges is the number of core edges the predictor sums per step.
@@ -120,7 +134,6 @@ func (fp *FastPredictor) Predict(ctx context.Context, input [][]float64) ([]floa
 	if len(input) == 0 {
 		return nil, fmt.Errorf("empty input sequence")
 	}
-	fp.x = fp.x[:0]
 	for t, r := range input {
 		if len(r) != fp.inputSize {
 			return nil, fmt.Errorf("input[%d] width %d, want %d", t, len(r), fp.inputSize)
@@ -129,27 +142,22 @@ func (fp *FastPredictor) Predict(ctx context.Context, input [][]float64) ([]floa
 			if !finite(v) || math.Abs(v) > math.MaxFloat32 {
 				return nil, fmt.Errorf("input[%d][%d] cannot be represented as finite float32", t, i)
 			}
-			fp.x = append(fp.x, float32(v))
 		}
-	}
-	x, err := nn.NewTensor([]int{len(input), fp.inputSize}, fp.x)
-	if err != nil {
-		return nil, err
-	}
-	z, err := nn.MatMul(x, fp.encoder)
-	if err != nil {
-		return nil, err
-	}
-	encoded, err := z.Float32Data()
-	if err != nil {
-		return nil, err
 	}
 	if err := fp.core.Reset(fp.initial); err != nil {
 		return nil, err
 	}
-	width := len(encoded) / len(input)
-	for t := range input {
-		enc := encoded[t*width : (t+1)*width]
+	width, enc := fp.width, fp.enc
+	for t, r := range input {
+		// enc = x_t · encoder, summed over the inputs in order.
+		clear(enc)
+		for i, v := range r {
+			xi := float32(v)
+			w := fp.encoder[i*width : (i+1)*width : (i+1)*width]
+			for j := range enc {
+				enc[j] += xi * w[j]
+			}
+		}
 		in := enc
 		if fp.inputNodes != nil {
 			in = fp.row
@@ -166,24 +174,17 @@ func (fp *FastPredictor) Predict(ctx context.Context, input [][]float64) ([]floa
 			}
 		}
 	}
-	y := fp.core.Output()
-	for i, id := range fp.readoutNodes {
-		fp.sel[i] = y[id]
+	y, out, h := fp.core.Output(), fp.outputSize, fp.h
+	clear(h)
+	for r, id := range fp.readoutNodes {
+		yr := y[id]
+		w := fp.readout[r*out : (r+1)*out : (r+1)*out]
+		for o := range h {
+			h[o] += yr * w[o]
+		}
 	}
-	h, err := nn.NewTensor([]int{len(fp.sel)}, fp.sel)
-	if err != nil {
-		return nil, err
-	}
-	pred, err := nn.MatMul(h, fp.readout)
-	if err != nil {
-		return nil, err
-	}
-	out, err := pred.Float32Data()
-	if err != nil {
-		return nil, err
-	}
-	logits := make([]float64, len(out))
-	for i, v := range out {
+	logits := make([]float64, out)
+	for i, v := range h {
 		if !finite(float64(v)) {
 			return nil, fmt.Errorf("non-finite prediction")
 		}

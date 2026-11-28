@@ -161,10 +161,10 @@ func BenchmarkInfer32K22(b *testing.B) { benchInferPair(b, 22) }
 func BenchmarkInfer32K36(b *testing.B) { benchInferPair(b, 36) }
 
 // BenchmarkInfer32Speech is the speech model's core shape: 416 nodes, 54
-// in-edges each (about 22.5k with self-loops), the sigmoid gate, tanh and 28
-// steps.
+// in-edges each (about 22.5k with self-loops), the sigmoid gate, softsign and
+// 28 steps.
 func BenchmarkInfer32Speech(b *testing.B) {
-	k := newInfer32CaseWith(b, 416, 54, 28, true, GateCurrent, "tanh")
+	k := newInfer32CaseWith(b, 416, 54, 28, true, GateCurrent, "softsign")
 	f, err := k.m.CompileInfer32(k.p)
 	if err != nil {
 		b.Fatal(err)
