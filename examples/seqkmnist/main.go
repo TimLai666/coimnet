@@ -150,8 +150,11 @@ type settings struct {
 	// Wiring "block8" draws each node's in-edges as whole aligned windows of
 	// 8 consecutive source nodes (distinct windows; the last one is cut to
 	// InDegree mod 8), instead of InDegree independent sources, so a
-	// vectorized kernel can load a window without a gather. Empty keeps the
-	// uniform random sources.
+	// vectorized kernel can load a window without a gather. "tile8" also
+	// groups the targets by eight: the eight nodes of an aligned group share
+	// their InDegree/8 windows, so the edges form dense 8x8 tiles that
+	// dynamics.Infer32 multiplies as small matrices. Empty keeps the uniform
+	// random sources.
 	Wiring string `json:"wiring,omitempty"`
 	// Core "lif" swaps the continuous core for the spiking dynamics.LIF on
 	// the same edges and initial weights, with a trainable base threshold in
@@ -271,7 +274,7 @@ func main() {
 	flag.Float64Var(&s.Inhibitory, "inhibitory", 0.5, "with --dale, the probability that a node is inhibitory")
 	flag.Float64Var(&s.TauMax, "tau-max", 0, "draw each node's initial tau log-uniformly from [2, N] (0 keeps tau = 2)")
 	flag.BoolVar(&s.SelfLoops, "self-loops", false, "add a self edge to every node, weight 0 at the start")
-	flag.StringVar(&s.Wiring, "wiring", "", `"block8" draws each node's in-edges as aligned windows of 8 consecutive sources (needs --nodes divisible by 8, no --store)`)
+	flag.StringVar(&s.Wiring, "wiring", "", `"block8" draws each node's in-edges as aligned windows of 8 consecutive sources; "tile8" also makes each aligned group of 8 nodes share its windows (needs --nodes divisible by 8, tile8 also --in-degree divisible by 8; no --store)`)
 	flag.BoolVar(&s.SpreadInputs, "spread-inputs", false, "with --store, move every edge leaving an input node to a random non-input target (same edge count and input out-degrees)")
 	flag.BoolVar(&s.DropSelfLoops, "drop-self-loops", false, "with --store, move every self edge to another target of the same source (same edge count and out-degrees)")
 	flag.StringVar(&s.TauHops, "tau-hops", "", `initial tau by hop distance from the input nodes, e.g. "1,3,15" (the last value covers farther nodes)`)
@@ -472,8 +475,8 @@ func run(s settings, reportPath, benchPath, savePath, checkpointPath, machine st
 	} else if s.Rewire != "" || s.Tie != "" || s.InputTypePrefix != "" || s.SpreadInputs || s.DropSelfLoops {
 		return errors.New("--rewire, --tie, --input-type-prefix, --spread-inputs and --drop-self-loops need --store")
 	}
-	if s.Wiring != "" && (s.Wiring != "block8" || s.Store != "" || s.Nodes%8 != 0) {
-		return errors.New(`--wiring takes "block8", needs --nodes divisible by 8 and does not combine with --store`)
+	if s.Wiring != "" && ((s.Wiring != "block8" && s.Wiring != "tile8") || s.Store != "" || s.Nodes%8 != 0 || (s.Wiring == "tile8" && s.InDegree%8 != 0)) {
+		return errors.New(`--wiring takes "block8" or "tile8", needs --nodes (and for tile8 --in-degree) divisible by 8 and does not combine with --store`)
 	}
 	if s.Tie != "" && ((s.Tie != "type" && s.Tie != "type-shuffled") || s.Dale || s.Core != "") {
 		return errors.New(`--tie takes "type" or "type-shuffled" and does not combine with --dale or --core`)
@@ -691,6 +694,8 @@ func build(s settings, topo *topology) (learning.Config, learning.Parameters, in
 		sources, targets = append([]int(nil), topo.sources...), append([]int(nil), topo.targets...)
 	} else if s.Wiring == "block8" {
 		sources, targets = block8Wiring(rng, s.Nodes, s.InDegree)
+	} else if s.Wiring == "tile8" {
+		sources, targets = tile8Wiring(rng, s.Nodes, s.InDegree)
 	} else {
 		for t := 0; t < s.Nodes; t++ {
 			for _, src := range rng.Perm(s.Nodes)[:s.InDegree] {
