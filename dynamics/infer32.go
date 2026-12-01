@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"slices"
 )
 
 // Infer32 is a float32 prediction path for an undelayed continuous model
@@ -20,10 +21,18 @@ type Infer32 struct {
 	// edge packs each in-edge as its float32 weight's bits in the low half
 	// and its source in the high half, so the sum loads one word per edge
 	// besides the gathered output.
-	edge  []uint64
-	bias  []float32
-	gain  []float32
-	gbias []float32
+	edge []uint64
+	// A node's in-edges from all eight sources of an aligned window
+	// 8b..8b+7 are kept as a block instead: node i's blocks are
+	// [bstart[i], bstart[i+1]), block k reads row[bsrc[k]:bsrc[k]+8] with
+	// the weights bw[8k:8k+8], so the sum loads both contiguously instead of
+	// gathering (seqkmnist --wiring block8 draws edges this way).
+	bstart []int32
+	bsrc   []int32
+	bw     []float32
+	bias   []float32
+	gain   []float32
+	gbias  []float32
 	// gstate is the GateCurrentState voltage weight, nil for other gates.
 	gstate []float32
 	alpha  []float32
@@ -94,6 +103,7 @@ func (m *Continuous) CompileInfer32(p Parameters) (*Infer32, error) {
 		next[t]++
 		f.edge[k] = uint64(m.config.Sources[e])<<32 | uint64(math.Float32bits(float32(p.Weights[e])))
 	}
+	f.packBlocks()
 	for i := range n {
 		tau := math.Exp(p.LogTau[i])
 		if !finite(tau) || tau <= 0 {
@@ -105,9 +115,56 @@ func (m *Continuous) CompileInfer32(p Parameters) (*Infer32, error) {
 	return f, nil
 }
 
+// packBlocks moves every node's in-edges that cover a whole aligned window of
+// eight sources into a block. A window with a repeated source or a missing
+// one stays as single edges.
+func (f *Infer32) packBlocks() {
+	f.bstart = make([]int32, f.n+1)
+	kept := f.edge[:0:0]
+	start := make([]int32, f.n+1)
+	for i := range f.n {
+		es := f.edge[f.start[i]:f.start[i+1]]
+		count := map[int32]int{}
+		for _, e := range es {
+			count[int32(e>>32)/8]++
+		}
+		seen := map[int32]uint8{}
+		for _, e := range es {
+			src := int32(e >> 32)
+			seen[src/8] |= 1 << (src % 8)
+		}
+		var windows []int32
+		for w, c := range count {
+			if c == 8 && seen[w] == 0xff {
+				windows = append(windows, w)
+			}
+		}
+		slices.Sort(windows)
+		for _, w := range windows {
+			block := [8]float32{}
+			for _, e := range es {
+				if int32(e>>32)/8 == w {
+					block[int32(e>>32)%8] = math.Float32frombits(uint32(e))
+				}
+			}
+			f.bsrc = append(f.bsrc, w*8)
+			f.bw = append(f.bw, block[:]...)
+		}
+		f.bstart[i+1] = int32(len(f.bsrc))
+		for _, e := range es {
+			src := int32(e >> 32)
+			if !slices.Contains(windows, src/8) {
+				kept = append(kept, e)
+			}
+		}
+		start[i+1] = int32(len(kept))
+	}
+	f.edge, f.start = kept, start
+}
+
 // Edges is the number of edges Infer32 sums, those with a nonzero float32
 // weight.
-func (f *Infer32) Edges() int { return len(f.edge) }
+func (f *Infer32) Edges() int { return len(f.edge) + len(f.bw) }
 
 // Nodes is the core width every input row and the initial voltage must have.
 func (f *Infer32) Nodes() int { return f.n }
@@ -178,8 +235,26 @@ func (f *Infer32) accumulate(in []float32) {
 		for ; j < len(es); j++ {
 			a0 += math.Float32frombits(uint32(es[j])) * row[es[j]>>32]
 		}
-		drive[i] = in[i] + (a0 + a1) + (a2 + a3)
+		sum := (a0 + a1) + (a2 + a3)
+		if b0, b1 := f.bstart[i], f.bstart[i+1]; b1 > b0 {
+			sum += blockDot(f.bw[8*b0:8*b1], f.bsrc[b0:b1], row)
+		}
+		drive[i] = in[i] + sum
 	}
+}
+
+// blockDotGo sums w[8k+j]*row[src[k]+j] over the blocks, lane j of eight
+// accumulators taking offset j, then adds the lanes pairwise.
+func blockDotGo(w []float32, src []int32, row []float32) float32 {
+	var a [8]float32
+	for k, s := range src {
+		r := row[s : s+8 : s+8]
+		ws := w[8*k : 8*k+8 : 8*k+8]
+		for j := range a {
+			a[j] += ws[j] * r[j]
+		}
+	}
+	return ((a[0] + a[4]) + (a[1] + a[5])) + ((a[2] + a[6]) + (a[3] + a[7]))
 }
 
 func (f *Infer32) activate(v float32) float32 {

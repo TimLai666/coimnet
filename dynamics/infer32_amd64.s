@@ -177,3 +177,41 @@ softsign:
 	DIVPS X3, X6
 	MOVUPS X6, (R9)(SI*1)
 	JMP next
+
+// func blockDotSSE(w *float32, src *int32, row *float32, blocks int) float32
+// X0 holds lanes 0-3 and X1 lanes 4-7 of blockDotGo's accumulators; the end
+// adds them as ((a0+a4)+(a1+a5))+((a2+a6)+(a3+a7)).
+TEXT ·blockDotSSE(SB), NOSPLIT, $0-36
+	MOVQ w+0(FP), DI
+	MOVQ src+8(FP), SI
+	MOVQ row+16(FP), R8
+	MOVQ blocks+24(FP), CX
+	XORPS X0, X0
+	XORPS X1, X1
+	TESTQ CX, CX
+	JLE sum
+block:
+	MOVLQSX (SI), AX
+	MOVUPS (R8)(AX*4), X2
+	MOVUPS 16(R8)(AX*4), X3
+	MOVUPS (DI), X4
+	MOVUPS 16(DI), X5
+	MULPS X4, X2
+	MULPS X5, X3
+	ADDPS X2, X0
+	ADDPS X3, X1
+	ADDQ $32, DI
+	ADDQ $4, SI
+	DECQ CX
+	JNZ block
+sum:
+	// X0 = (a0+a4, a1+a5, a2+a6, a3+a7)
+	ADDPS X1, X0
+	MOVAPS X0, X1
+	SHUFPS $0xB1, X1, X1
+	// X1 = (a1+a5, a0+a4, a3+a7, a2+a6); X0+X1 lane 0 = (a0+a4)+(a1+a5), lane 2 = (a2+a6)+(a3+a7)
+	ADDPS X1, X0
+	MOVHLPS X0, X1
+	ADDSS X1, X0
+	MOVSS X0, ret+32(FP)
+	RET

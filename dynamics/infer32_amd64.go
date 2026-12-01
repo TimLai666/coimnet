@@ -34,3 +34,18 @@ var sseTable = func() (t [sseConstants][4]uint32) {
 	}
 	return t
 }()
+
+// blockDotSSE is blockDotGo with SSE: two four-lane accumulators hold lanes
+// 0-3 and 4-7, in the same order, so the result is bit-identical.
+//
+//go:noescape
+func blockDotSSE(w *float32, src *int32, row *float32, blocks int) float32
+
+func blockDot(w []float32, src []int32, row []float32) float32 {
+	for _, s := range src {
+		if int(s)+8 > len(row) {
+			panic("dynamics: block source out of range")
+		}
+	}
+	return blockDotSSE(&w[0], &src[0], &row[0], len(src))
+}

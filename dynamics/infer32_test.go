@@ -204,3 +204,107 @@ func TestFloat32TanhAndSigmoidAreAccurate(t *testing.T) {
 		t.Fatalf("sigmoid32(200) = %g", s)
 	}
 }
+
+// newInfer32BlockCase wires every node from windows aligned windows of eight
+// consecutive sources (as seqkmnist --wiring block8 does) plus extra single
+// random edges, which may repeat or partly cover a window and must then stay
+// single edges.
+func newInfer32BlockCase(tb testing.TB, nodes, windows, extra, steps int) infer32Case {
+	k := newInfer32CaseWith(tb, nodes, extra, steps, false, GateCurrent, "softsign")
+	rnd := rand.New(rand.NewPCG(3, 4))
+	c := k.m.config
+	sources, targets := append([]int(nil), c.Sources...), append([]int(nil), c.Targets...)
+	for t := range nodes {
+		for _, w := range rnd.Perm(nodes / 8)[:windows] {
+			for j := range 8 {
+				sources, targets = append(sources, w*8+j), append(targets, t)
+			}
+		}
+	}
+	m, err := NewContinuous(Config{Nodes: nodes, DT: 1, Activation: c.Activation, Gate: c.Gate, Sources: sources, Targets: targets})
+	if err != nil {
+		tb.Fatal(err)
+	}
+	k.m = m
+	for len(k.p.Weights) < len(sources) {
+		k.p.Weights = append(k.p.Weights, rnd.NormFloat64()*.2)
+	}
+	return k
+}
+
+func TestInfer32BlocksMatchInfer(t *testing.T) {
+	const nodes = 200
+	k := newInfer32BlockCase(t, nodes, 5, 3, 30)
+	ctx := context.Background()
+	want, err := k.m.InferLast(ctx, k.p, make([]float64, nodes), k.inputs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f, err := k.m.CompileInfer32(k.p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A window that also received a random single edge has nine edges and
+	// stays unpacked, so a little fewer blocks than windows are expected.
+	if f.Edges() != len(k.p.Weights) || len(f.bsrc) > 5*nodes || len(f.bsrc) < 4*nodes {
+		t.Fatalf("Edges %d of %d, %d blocks for %d windows", f.Edges(), len(k.p.Weights), len(f.bsrc), 5*nodes)
+	}
+	got, err := f.InferLast(ctx, make([]float32, nodes), k.inputs3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	worst := 0.0
+	for i := range want {
+		worst = math.Max(worst, math.Abs(want[i]-float64(got[i])))
+	}
+	if worst > 1e-4 {
+		t.Fatalf("max |float32 - float64| = %g, want <= 1e-4", worst)
+	}
+}
+
+func TestBlockDotMatchesGoExactly(t *testing.T) {
+	rnd := rand.New(rand.NewPCG(5, 6))
+	row := make([]float32, 64)
+	for i := range row {
+		row[i] = float32(rnd.NormFloat64())
+	}
+	for blocks := 1; blocks <= 9; blocks++ {
+		w := make([]float32, 8*blocks)
+		src := make([]int32, blocks)
+		for i := range w {
+			w[i] = float32(rnd.NormFloat64())
+		}
+		for i := range src {
+			src[i] = int32(8 * rnd.IntN(8))
+		}
+		if got, want := blockDot(w, src, row), blockDotGo(w, src, row); math.Float32bits(got) != math.Float32bits(want) {
+			t.Fatalf("%d blocks: %v, Go loop %v", blocks, got, want)
+		}
+	}
+}
+
+// BenchmarkInfer32SpeechBlock8 is the speech shape on the KWS features (49
+// steps) with 7 aligned windows of 8 in-edges per node, against
+// BenchmarkInfer32Speech49's 56 random in-edges.
+func BenchmarkInfer32SpeechBlock8(b *testing.B) {
+	benchInfer32(b, newInfer32BlockCase(b, 416, 7, 0, 49))
+}
+
+func BenchmarkInfer32Speech49(b *testing.B) {
+	benchInfer32(b, newInfer32CaseWith(b, 416, 56, 49, true, GateCurrent, "softsign"))
+}
+
+func benchInfer32(b *testing.B, k infer32Case) {
+	f, err := k.m.CompileInfer32(k.p)
+	if err != nil {
+		b.Fatal(err)
+	}
+	init := make([]float32, f.n)
+	ctx := context.Background()
+	b.ReportAllocs()
+	for b.Loop() {
+		if _, err := f.InferLast(ctx, init, k.inputs3); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
