@@ -210,12 +210,22 @@ func TestFloat32TanhAndSigmoidAreAccurate(t *testing.T) {
 // random edges, which may repeat or partly cover a window and must then stay
 // single edges.
 func newInfer32BlockCase(tb testing.TB, nodes, windows, extra, steps int) infer32Case {
+	return newInfer32WindowCase(tb, nodes, windows, extra, steps, false)
+}
+
+// newInfer32WindowCase is newInfer32BlockCase whose aligned groups of eight
+// nodes share their windows when tiles is set (seqkmnist --wiring tile8).
+func newInfer32WindowCase(tb testing.TB, nodes, windows, extra, steps int, tiles bool) infer32Case {
 	k := newInfer32CaseWith(tb, nodes, extra, steps, false, GateCurrent, "softsign")
 	rnd := rand.New(rand.NewPCG(3, 4))
 	c := k.m.config
 	sources, targets := append([]int(nil), c.Sources...), append([]int(nil), c.Targets...)
+	var shared []int
 	for t := range nodes {
-		for _, w := range rnd.Perm(nodes / 8)[:windows] {
+		if !tiles || t%8 == 0 {
+			shared = rnd.Perm(nodes / 8)[:windows]
+		}
+		for _, w := range shared {
 			for j := range 8 {
 				sources, targets = append(sources, w*8+j), append(targets, t)
 			}
@@ -307,4 +317,67 @@ func benchInfer32(b *testing.B, k infer32Case) {
 			b.Fatal(err)
 		}
 	}
+}
+
+func TestInfer32TilesMatchInfer(t *testing.T) {
+	const nodes = 200
+	k := newInfer32WindowCase(t, nodes, 5, 3, 30, true)
+	ctx := context.Background()
+	want, err := k.m.InferLast(ctx, k.p, make([]float64, nodes), k.inputs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f, err := k.m.CompileInfer32(k.p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A window that one node of its group also receives as a random single
+	// edge stays that node's single edges and the other nodes' blocks; with
+	// 24 random edges per group about 40% of the windows remain tiles.
+	if f.Edges() != len(k.p.Weights) || len(f.tsrc) > 5*nodes/8 || len(f.tsrc) < nodes/8 {
+		t.Fatalf("Edges %d of %d, %d tiles for %d shared windows", f.Edges(), len(k.p.Weights), len(f.tsrc), 5*nodes/8)
+	}
+	got, err := f.InferLast(ctx, make([]float32, nodes), k.inputs3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	worst := 0.0
+	for i := range want {
+		worst = math.Max(worst, math.Abs(want[i]-float64(got[i])))
+	}
+	if worst > 1e-4 {
+		t.Fatalf("max |float32 - float64| = %g, want <= 1e-4", worst)
+	}
+}
+
+func TestTileDotMatchesGoExactly(t *testing.T) {
+	rnd := rand.New(rand.NewPCG(7, 8))
+	row := make([]float32, 64)
+	for i := range row {
+		row[i] = float32(rnd.NormFloat64())
+	}
+	for tiles := 1; tiles <= 5; tiles++ {
+		w := make([]float32, 64*tiles)
+		src := make([]int32, tiles)
+		for i := range w {
+			w[i] = float32(rnd.NormFloat64())
+		}
+		for i := range src {
+			src[i] = int32(8 * rnd.IntN(8))
+		}
+		var got, want [8]float32
+		tileDot(w, src, row, &got)
+		tileDotGo(w, src, row, &want)
+		for i := range got {
+			if math.Float32bits(got[i]) != math.Float32bits(want[i]) {
+				t.Fatalf("%d tiles, node %d: %v, Go loop %v", tiles, i, got[i], want[i])
+			}
+		}
+	}
+}
+
+// BenchmarkInfer32SpeechTile8 is BenchmarkInfer32SpeechBlock8 with every
+// aligned group of eight nodes sharing its windows.
+func BenchmarkInfer32SpeechTile8(b *testing.B) {
+	benchInfer32(b, newInfer32WindowCase(b, 416, 7, 0, 49, true))
 }

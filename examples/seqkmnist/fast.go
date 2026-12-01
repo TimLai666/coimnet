@@ -84,3 +84,21 @@ func block8Wiring(rng *rand.Rand, nodes, degree int) (sources, targets []int) {
 	}
 	return sources, targets
 }
+
+// tile8Wiring gives every aligned group of 8 nodes the same degree/8 distinct
+// aligned windows of 8 consecutive sources, so each window and group form a
+// dense 8x8 tile. nodes and degree must be multiples of 8 and degree at most
+// nodes.
+func tile8Wiring(rng *rand.Rand, nodes, degree int) (sources, targets []int) {
+	for g := range nodes / 8 {
+		windows := rng.Perm(nodes / 8)[:degree/8]
+		for t := g * 8; t < g*8+8; t++ {
+			for _, w := range windows {
+				for j := range 8 {
+					sources, targets = append(sources, w*8+j), append(targets, t)
+				}
+			}
+		}
+	}
+	return sources, targets
+}

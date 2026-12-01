@@ -49,3 +49,19 @@ func blockDot(w []float32, src []int32, row []float32) float32 {
 	}
 	return blockDotSSE(&w[0], &src[0], &row[0], len(src))
 }
+
+// tileDotSSE is tileDotGo with SSE: X0 holds nodes 0-3 and X1 nodes 4-7, and
+// each source is broadcast and multiplied into both in tileDotGo's order, so
+// the result is bit-identical.
+//
+//go:noescape
+func tileDotSSE(w *float32, src *int32, row *float32, tiles int, out *[8]float32)
+
+func tileDot(w []float32, src []int32, row []float32, out *[8]float32) {
+	for _, s := range src {
+		if int(s)+8 > len(row) {
+			panic("dynamics: tile source out of range")
+		}
+	}
+	tileDotSSE(&w[0], &src[0], &row[0], len(src), out)
+}

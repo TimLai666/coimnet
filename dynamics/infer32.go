@@ -30,6 +30,16 @@ type Infer32 struct {
 	bstart []int32
 	bsrc   []int32
 	bw     []float32
+	// A window that is a block of all eight nodes of an aligned group
+	// 8g..8g+7 is kept once as a tile: group g's tiles are
+	// [tstart[g], tstart[g+1]), tile k reads row[tsrc[k]:tsrc[k]+8] and its
+	// weights tw[64k+8j+t] link source tsrc[k]+j to node 8g+t, so one load of
+	// a source feeds eight nodes (seqkmnist --wiring tile8). tsum holds the
+	// tiles' contribution to every node during accumulate.
+	tstart []int32
+	tsrc   []int32
+	tw     []float32
+	tsum   []float32
 	bias   []float32
 	gain   []float32
 	gbias  []float32
@@ -104,6 +114,7 @@ func (m *Continuous) CompileInfer32(p Parameters) (*Infer32, error) {
 		f.edge[k] = uint64(m.config.Sources[e])<<32 | uint64(math.Float32bits(float32(p.Weights[e])))
 	}
 	f.packBlocks()
+	f.packTiles()
 	for i := range n {
 		tau := math.Exp(p.LogTau[i])
 		if !finite(tau) || tau <= 0 {
@@ -162,9 +173,69 @@ func (f *Infer32) packBlocks() {
 	f.edge, f.start = kept, start
 }
 
+// packTiles moves the windows that every node of an aligned group of eight
+// holds as a block into a tile of that group. It needs Nodes divisible by 8.
+func (f *Infer32) packTiles() {
+	groups := 0
+	if f.n%8 == 0 {
+		groups = f.n / 8
+	}
+	f.tstart = make([]int32, groups+1)
+	f.tsum = make([]float32, f.n)
+	tiled := make([]map[int32]bool, f.n)
+	for g := range groups {
+		count := map[int32]int{}
+		for t := g * 8; t < g*8+8; t++ {
+			for k := f.bstart[t]; k < f.bstart[t+1]; k++ {
+				count[f.bsrc[k]]++
+			}
+		}
+		var windows []int32
+		for src, c := range count {
+			if c == 8 {
+				windows = append(windows, src)
+			}
+		}
+		slices.Sort(windows)
+		for _, src := range windows {
+			tile := make([]float32, 64)
+			for t := g * 8; t < g*8+8; t++ {
+				for k := f.bstart[t]; k < f.bstart[t+1]; k++ {
+					if f.bsrc[k] == src {
+						for j := range 8 {
+							tile[8*j+t-g*8] = f.bw[8*k+int32(j)]
+						}
+						if tiled[t] == nil {
+							tiled[t] = map[int32]bool{}
+						}
+						tiled[t][src] = true
+					}
+				}
+			}
+			f.tsrc = append(f.tsrc, src)
+			f.tw = append(f.tw, tile...)
+		}
+		f.tstart[g+1] = int32(len(f.tsrc))
+	}
+	if len(f.tsrc) == 0 {
+		return
+	}
+	bstart, bsrc, bw := make([]int32, f.n+1), []int32(nil), []float32(nil)
+	for t := range f.n {
+		for k := f.bstart[t]; k < f.bstart[t+1]; k++ {
+			if !tiled[t][f.bsrc[k]] {
+				bsrc = append(bsrc, f.bsrc[k])
+				bw = append(bw, f.bw[8*k:8*k+8]...)
+			}
+		}
+		bstart[t+1] = int32(len(bsrc))
+	}
+	f.bstart, f.bsrc, f.bw = bstart, bsrc, bw
+}
+
 // Edges is the number of edges Infer32 sums, those with a nonzero float32
 // weight.
-func (f *Infer32) Edges() int { return len(f.edge) + len(f.bw) }
+func (f *Infer32) Edges() int { return len(f.edge) + len(f.bw) + len(f.tw) }
 
 // Nodes is the core width every input row and the initial voltage must have.
 func (f *Infer32) Nodes() int { return f.n }
@@ -220,6 +291,16 @@ func (f *Infer32) InferLast(ctx context.Context, initial []float32, inputs [][]f
 func (f *Infer32) accumulate(in []float32) {
 	row, edge, drive := f.y[:f.n], f.edge, f.drive[:f.n]
 	in = in[:f.n]
+	tsum := f.tsum[:f.n]
+	for g := range len(f.tstart) - 1 {
+		k0, k1 := f.tstart[g], f.tstart[g+1]
+		out := (*[8]float32)(tsum[8*g : 8*g+8])
+		if k1 > k0 {
+			tileDot(f.tw[64*k0:64*k1], f.tsrc[k0:k1], row, out)
+		} else {
+			*out = [8]float32{}
+		}
+	}
 	for i := range drive {
 		lo, hi := f.start[i], f.start[i+1]
 		es := edge[lo:hi:hi]
@@ -239,8 +320,25 @@ func (f *Infer32) accumulate(in []float32) {
 		if b0, b1 := f.bstart[i], f.bstart[i+1]; b1 > b0 {
 			sum += blockDot(f.bw[8*b0:8*b1], f.bsrc[b0:b1], row)
 		}
-		drive[i] = in[i] + sum
+		drive[i] = in[i] + (sum + tsum[i])
 	}
+}
+
+// tileDotGo sets out[t] to the sum over the tiles and j of
+// w[64k+8j+t]*row[src[k]+j], adding in tile order and, within a tile, in j
+// order.
+func tileDotGo(w []float32, src []int32, row []float32, out *[8]float32) {
+	var a [8]float32
+	for k, s := range src {
+		r := row[s : s+8 : s+8]
+		ws := w[64*k : 64*k+64 : 64*k+64]
+		for j, x := range r {
+			for t := range a {
+				a[t] += ws[8*j+t] * x
+			}
+		}
+	}
+	*out = a
 }
 
 // blockDotGo sums w[8k+j]*row[src[k]+j] over the blocks, lane j of eight
