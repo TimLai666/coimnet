@@ -152,11 +152,7 @@ func (fp *FastPredictor) Predict(ctx context.Context, input [][]float64) ([]floa
 		// enc = x_t · encoder, summed over the inputs in order.
 		clear(enc)
 		for i, v := range r {
-			xi := float32(v)
-			w := fp.encoder[i*width : (i+1)*width : (i+1)*width]
-			for j := range enc {
-				enc[j] += xi * w[j]
-			}
+			axpy32(enc, fp.encoder[i*width:(i+1)*width], float32(v))
 		}
 		in := enc
 		if fp.inputNodes != nil {
@@ -178,10 +174,7 @@ func (fp *FastPredictor) Predict(ctx context.Context, input [][]float64) ([]floa
 	clear(h)
 	for r, id := range fp.readoutNodes {
 		yr := y[id]
-		w := fp.readout[r*out : (r+1)*out : (r+1)*out]
-		for o := range h {
-			h[o] += yr * w[o]
-		}
+		axpy32(h, fp.readout[r*out:(r+1)*out], yr)
 	}
 	logits := make([]float64, out)
 	for i, v := range h {

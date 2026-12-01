@@ -234,3 +234,27 @@ func BenchmarkFastPredictSpeech(b *testing.B) {
 		}
 	}
 }
+
+func TestAxpy32MatchesGoLoopExactly(t *testing.T) {
+	rnd := rand.New(rand.NewPCG(9, 10))
+	for n := range 19 {
+		dst, x := make([]float32, n), make([]float32, n+3)
+		for i := range dst {
+			dst[i] = float32(rnd.NormFloat64())
+		}
+		for i := range x {
+			x[i] = float32(rnd.NormFloat64())
+		}
+		a := float32(rnd.NormFloat64())
+		want := append([]float32(nil), dst...)
+		for j := range want {
+			want[j] += a * x[j]
+		}
+		axpy32(dst, x, a)
+		for j := range dst {
+			if math.Float32bits(dst[j]) != math.Float32bits(want[j]) {
+				t.Fatalf("n %d, element %d: %v, Go loop %v", n, j, dst[j], want[j])
+			}
+		}
+	}
+}
