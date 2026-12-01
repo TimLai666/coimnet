@@ -11,3 +11,5 @@ var sseTable [sseConstants][4]uint32
 func stepSigmoidSSE(drive, v, y, bias, gain, gb, alpha *float32, k *[sseConstants][4]uint32, n, softsign int) {
 	panic("stepSigmoidSSE needs amd64")
 }
+
+func blockDot(w []float32, src []int32, row []float32) float32 { return blockDotGo(w, src, row) }
