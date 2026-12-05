@@ -167,6 +167,25 @@ func TestReadSeqGroupsFrames(t *testing.T) {
 			}
 		}
 	}
+	for _, cols := range []int{1, 2, 3} {
+		want, wantY, _, _, err := readSeq(path, 5, cols)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, gotY, err := readSeq32(path, 5, cols)
+		if err != nil || !slices.Equal(gotY, wantY) || len(got) != len(want) {
+			t.Fatalf("readSeq32 cols %d: labels %v, %d sequences, %v", cols, gotY, len(got), err)
+		}
+		for i := range want {
+			for step := range want[i] {
+				for j, v := range want[i][step] {
+					if float64(got[i][step][j]) != v {
+						t.Fatalf("readSeq32 cols %d: sequence %d step %d value %d = %v, readSeq %v", cols, i, step, j, got[i][step][j], v)
+					}
+				}
+			}
+		}
+	}
 	if xs, _, _, _, err := readSeq(path, 1, 1); err != nil || len(xs) != 1 {
 		t.Fatalf("limit 1: %d sequences, %v", len(xs), err)
 	}

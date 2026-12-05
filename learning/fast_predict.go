@@ -125,6 +125,17 @@ func pruneSmallest(w []float64, k int) []float64 {
 // Predict starts an independent episode at zero voltage and returns the
 // last-step readout, like Network.Predict.
 func (fp *FastPredictor) Predict(ctx context.Context, input [][]float64) ([]float64, error) {
+	return fastPredict(fp, ctx, input)
+}
+
+// Predict32 is Predict for float32 input rows, which the float32 path reads
+// without converting, so a caller can keep its inputs at half the memory.
+// Given the same values it returns the same logits as Predict.
+func (fp *FastPredictor) Predict32(ctx context.Context, input [][]float32) ([]float64, error) {
+	return fastPredict(fp, ctx, input)
+}
+
+func fastPredict[T float32 | float64](fp *FastPredictor, ctx context.Context, input [][]T) ([]float64, error) {
 	if ctx == nil {
 		return nil, fmt.Errorf("nil context")
 	}
@@ -138,8 +149,8 @@ func (fp *FastPredictor) Predict(ctx context.Context, input [][]float64) ([]floa
 		if len(r) != fp.inputSize {
 			return nil, fmt.Errorf("input[%d] width %d, want %d", t, len(r), fp.inputSize)
 		}
-		for i, v := range r {
-			if !finite(v) || math.Abs(v) > math.MaxFloat32 {
+		for i, x := range r {
+			if v := float64(x); !finite(v) || math.Abs(v) > math.MaxFloat32 {
 				return nil, fmt.Errorf("input[%d][%d] cannot be represented as finite float32", t, i)
 			}
 		}

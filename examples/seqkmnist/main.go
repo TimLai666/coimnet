@@ -296,6 +296,7 @@ func main() {
 	checkpointPath := flag.String("checkpoint", "", "file rewritten after every epoch; a run started with an existing checkpoint of the same settings resumes from it")
 	loadPath := flag.String("load", "", "skip training: load this TrainingSnapshot JSON (or a --checkpoint file), evaluate it and (with --bench) measure it in this fresh process")
 	prune := flag.Float64("prune", 0, "with --fast-predict, leave out this fraction of core edges with the smallest |weight| (learning.CompileFastPredictPruned); with --val-count the held-out training images are scored too, to choose the fraction")
+	lean := flag.Bool("lean", false, "with --seq, --load, --fast-predict and --bench, measure the deployed footprint: keep the test clips as float32, score and time them with FastPredictor.Predict32 only, never build the training-side model")
 	fastPredict := flag.Bool("fast-predict", false, "with --load, also score the test split with the float32 learning.FastPredictor, report its argmax agreement with Trainer.Predict, and measure it with --bench")
 	machine := flag.String("machine", "", "machine name for the bench result (default: host name)")
 	cpuProfile := flag.String("cpuprofile", "", "write a CPU profile of the run to this new file")
@@ -324,8 +325,14 @@ func main() {
 		fmt.Fprintln(os.Stderr, "seqkmnist: --prune needs --fast-predict")
 		os.Exit(2)
 	}
+	if *lean && (!s.Seq || !*fastPredict || *benchPath == "") {
+		fmt.Fprintln(os.Stderr, "seqkmnist: --lean needs --seq, --load, --fast-predict and --bench")
+		os.Exit(2)
+	}
 	var err error
-	if *loadPath != "" {
+	if *lean {
+		err = runLean(s, *loadPath, *benchPath, *machine, *prune)
+	} else if *loadPath != "" {
 		err = runLoaded(s, *loadPath, *benchPath, *machine, *fastPredict, *prune)
 	} else {
 		err = run(s, *reportPath, *benchPath, *savePath, *checkpointPath, *machine)
@@ -335,6 +342,97 @@ func main() {
 		fmt.Fprintln(os.Stderr, "seqkmnist:", err)
 		os.Exit(1)
 	}
+}
+
+// runLean measures a saved model the way it would run deployed: the process
+// decodes the snapshot, compiles the float32 FastPredictor, keeps the test
+// clips as one float32 block (as scripts/kws/latency.py keeps them for ONNX
+// Runtime) and scores every clip with Predict32, timing the first 2000. It
+// never builds the float64 training-side model, so the peak RSS is the
+// runtime, the model and the float32 test clips.
+func runLean(s settings, loadPath, benchPath, machine string, prune float64) error {
+	ctx := context.Background()
+	b, err := os.ReadFile(loadPath)
+	if err != nil {
+		return err
+	}
+	snapshot, err := decodeSnapshot(b)
+	if err != nil {
+		return fmt.Errorf("%s: %w", loadPath, err)
+	}
+	b = nil
+	path := filepath.Join(s.DataDir, "test.seq")
+	width, classes, err := seqShape(path)
+	if err != nil {
+		return err
+	}
+	s.Width, s.Classes = width, classes
+	if in := snapshot.Config.InputSize; in > width && in%width == 0 {
+		s.Cols = in / width
+	}
+	if snapshot.Config.InputSize != s.inputSize() || snapshot.Config.OutputSize != classes {
+		return fmt.Errorf("%s reads %d values per step into %d classes, %s has %d and %d", loadPath, snapshot.Config.InputSize, snapshot.Config.OutputSize, path, s.inputSize(), classes)
+	}
+	xs, ys, err := readSeq32(path, s.TestCount, s.columns())
+	if err != nil {
+		return err
+	}
+	net, err := learning.NewNetwork(snapshot.Config)
+	if err != nil {
+		return err
+	}
+	fp, err := net.CompileFastPredictPruned(snapshot.Parameters, prune)
+	if err != nil {
+		return err
+	}
+	runtime.GOMAXPROCS(1)
+	correct := 0
+	for i, x := range xs {
+		logits, err := fp.Predict32(ctx, x)
+		if err != nil {
+			return err
+		}
+		if argmax(logits) == ys[i] {
+			correct++
+		}
+	}
+	accuracy := float64(correct) / float64(len(xs))
+	fmt.Printf("lean fast predict: test %.4f on %d clips\n", accuracy, len(xs))
+	latency, err := bench.Measure(ctx, 50, min(2000, len(xs)), func(ctx context.Context, i int) error {
+		_, err := fp.Predict32(ctx, xs[i])
+		return err
+	})
+	if err != nil {
+		return err
+	}
+	c := snapshot.Config.Dynamics
+	s.Nodes, s.Gate, s.Activation = c.Nodes, c.Gate != "", c.Activation
+	if c.Nodes > 0 {
+		s.InDegree = len(c.Sources) / c.Nodes
+	}
+	model := modelName(s) + "-fast32-lean"
+	parameters := bench.CountParameters(snapshot.Parameters)
+	trainable := bench.CountTrainable(snapshot.Parameters, snapshot.Options)
+	notes := []string{
+		fmt.Sprintf("one sequence per call (%d steps of %d values), float32 input through FastPredictor.Predict32", len(xs[0]), s.inputSize()),
+		"peak RSS covers decoding the snapshot, the float32 predictor and the float32 test clips; no training-side model is built",
+	}
+	if dropped := len(c.Sources) - fp.CoreEdges(); dropped > 0 {
+		model += fmt.Sprintf("-pruned%d", dropped)
+		parameters, trainable = parameters-int64(dropped), trainable-int64(dropped)
+		notes = append(notes, fmt.Sprintf("%d core edges with the smallest |weight| pruned; parameter counts exclude them", dropped))
+	}
+	result := bench.Result{
+		SchemaVersion: bench.SchemaVersion, Framework: "coimnet", Model: model,
+		Task: benchTask(s), Split: fmt.Sprintf("first:%d", len(xs)),
+		Host: bench.CurrentHost(machine, ""), Parameters: parameters, Trainable: trainable,
+		PeakRSSBytes: bench.PeakRSS(), Device: "cpu", Threads: 1, Latency: latency,
+		Quality: map[string]float64{"accuracy": accuracy}, Higher: []string{"accuracy"}, Notes: notes,
+	}
+	if err := result.Validate(); err != nil {
+		return err
+	}
+	return writeNew(benchPath, result)
 }
 
 // runLoaded evaluates a saved model in a process that never trained, so the
@@ -1295,6 +1393,52 @@ func seqHeader(r io.Reader, path string) ([4]uint32, error) {
 		return h, fmt.Errorf("%s: %w", path, err)
 	}
 	return h, nil
+}
+
+// readSeq32 is readSeq keeping the values as float32 in one block; every
+// step of every sequence is a view into it.
+func readSeq32(path string, limit, cols int) (xs [][][]float32, ys []int, err error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer f.Close()
+	h, err := seqHeader(f, path)
+	if err != nil {
+		return nil, nil, err
+	}
+	count, steps, width, classes := int(h[0]), int(h[1]), int(h[2]), int(h[3])
+	if steps == 0 || width == 0 || classes == 0 || steps%cols != 0 {
+		return nil, nil, fmt.Errorf("%s: %d steps of %d values into %d classes; --cols %d must divide the steps", path, steps, width, classes, cols)
+	}
+	labels := make([]int32, count)
+	if err := binary.Read(f, binary.LittleEndian, labels); err != nil {
+		return nil, nil, fmt.Errorf("%s labels: %w", path, err)
+	}
+	n := min(limit, count)
+	// Read one sequence at a time: binary.Read of the whole block would
+	// stage it in a byte buffer of the same size.
+	block := make([]float32, n*steps*width)
+	r := bufio.NewReaderSize(f, 1<<20)
+	for i := range n {
+		if err := binary.Read(r, binary.LittleEndian, block[i*steps*width:(i+1)*steps*width]); err != nil {
+			return nil, nil, fmt.Errorf("%s sequence %d: %w", path, i, err)
+		}
+	}
+	xs, ys = make([][][]float32, n), make([]int, n)
+	step := width * cols
+	for i := range n {
+		if labels[i] < 0 || int(labels[i]) >= classes {
+			return nil, nil, fmt.Errorf("%s: label %d of sequence %d is outside [0, %d)", path, labels[i], i, classes)
+		}
+		seq := block[i*steps*width : (i+1)*steps*width]
+		xs[i] = make([][]float32, steps/cols)
+		for t := range xs[i] {
+			xs[i][t] = seq[t*step : (t+1)*step : (t+1)*step]
+		}
+		ys[i] = int(labels[i])
+	}
+	return xs, ys, nil
 }
 
 // readSeq reads the first limit sequences of a COIMSEQ1 file (written by

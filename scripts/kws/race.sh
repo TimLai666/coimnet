@@ -133,7 +133,7 @@ print(re.search(r"s(\d+)\.report", best).group(1))')
     done
     if [ -n "$ours_best" ]; then
       taskset -c 0 nice -n 19 "$WORK/seqkmnist" --data-dir "$WORK/feats" --seq --load "$WORK/ours/s$ours_best.json" \
-        --fast-predict --bench "$RES/ours-latency-r$r.json"
+        --fast-predict --lean --bench "$RES/ours-latency-r$r.json"
     fi
   done
 }

@@ -187,8 +187,11 @@ func TestPruneSmallestDropsTheSmallestMagnitudes(t *testing.T) {
 // BenchmarkFastPredictSpeech is the speech recipe end to end: 28 inputs per
 // step into 77 input nodes, 416 nodes with 54 in-edges, sigmoid gate,
 // softsign, 339 readout nodes, 10 outputs, 28 steps.
-func BenchmarkFastPredictSpeech(b *testing.B) {
-	const nodes, degree, inputs, outputs, steps, inputNodes = 416, 54, 28, 10, 28, 77
+// speechFastPredictCase is the speech model's shape (416 nodes, 54 random
+// in-edges each, 28 inputs, 10 classes, 77 input nodes, the rest read out)
+// with random parameters.
+func speechFastPredictCase(tb testing.TB) (*Network, Parameters) {
+	const nodes, degree, inputs, outputs, inputNodes = 416, 54, 28, 10, 77
 	rnd := rand.New(rand.NewPCG(3, 4))
 	c := Config{Dynamics: dynamics.Config{Nodes: nodes, DT: 1, Activation: "softsign", Gate: dynamics.GateCurrent}, InputSize: inputs, OutputSize: outputs}
 	for target := range nodes {
@@ -205,7 +208,7 @@ func BenchmarkFastPredictSpeech(b *testing.B) {
 	}
 	n, err := NewNetwork(c)
 	if err != nil {
-		b.Fatal(err)
+		tb.Fatal(err)
 	}
 	e := len(c.Dynamics.Sources)
 	p := Parameters{Core: dynamics.Parameters{Weights: make([]float64, e), Bias: make([]float64, nodes), LogTau: make([]float64, nodes), GateGain: make([]float64, nodes), GateBias: make([]float64, nodes)},
@@ -215,10 +218,17 @@ func BenchmarkFastPredictSpeech(b *testing.B) {
 			w[i] = rnd.NormFloat64() * .2
 		}
 	}
+	return n, p
+}
+
+func BenchmarkFastPredictSpeech(b *testing.B) {
+	const inputs, steps = 28, 28
+	n, p := speechFastPredictCase(b)
 	fp, err := n.CompileFastPredict(p)
 	if err != nil {
 		b.Fatal(err)
 	}
+	rnd := rand.New(rand.NewPCG(5, 6))
 	x := make([][]float64, steps)
 	for t := range x {
 		x[t] = make([]float64, inputs)
@@ -256,5 +266,41 @@ func TestAxpy32MatchesGoLoopExactly(t *testing.T) {
 				t.Fatalf("n %d, element %d: %v, Go loop %v", n, j, dst[j], want[j])
 			}
 		}
+	}
+}
+
+func TestPredict32MatchesPredict(t *testing.T) {
+	net, p := speechFastPredictCase(t)
+	fp, err := net.CompileFastPredict(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rnd := rand.New(rand.NewPCG(11, 12))
+	in64 := make([][]float64, 5)
+	in32 := make([][]float32, 5)
+	for s := range in64 {
+		in64[s] = make([]float64, net.config.InputSize)
+		in32[s] = make([]float32, net.config.InputSize)
+		for i := range in64[s] {
+			x := float32(rnd.NormFloat64())
+			in64[s][i], in32[s][i] = float64(x), x
+		}
+	}
+	ctx := context.Background()
+	a, err := fp.Predict(ctx, in64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := fp.Predict32(ctx, in32)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			t.Fatalf("logit %d: Predict %v, Predict32 %v", i, a[i], b[i])
+		}
+	}
+	if _, err := fp.Predict32(ctx, [][]float32{{float32(math.Inf(1))}}); err == nil {
+		t.Fatal("Predict32 accepted a non-finite input of the wrong width")
 	}
 }
