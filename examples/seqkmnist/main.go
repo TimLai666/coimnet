@@ -350,17 +350,26 @@ func main() {
 // Runtime) and scores every clip with Predict32, timing the first 2000. It
 // never builds the float64 training-side model, so the peak RSS is the
 // runtime, the model and the float32 test clips.
-func runLean(s settings, loadPath, benchPath, machine string, prune float64) error {
-	ctx := context.Background()
-	b, err := os.ReadFile(loadPath)
+// readSnapshot decodes a saved model, keeping the file's bytes only for the
+// call so they are garbage before the test clips are read.
+func readSnapshot(path string) (learning.TrainingSnapshot, error) {
+	b, err := os.ReadFile(path)
 	if err != nil {
-		return err
+		return learning.TrainingSnapshot{}, err
 	}
 	snapshot, err := decodeSnapshot(b)
 	if err != nil {
-		return fmt.Errorf("%s: %w", loadPath, err)
+		return learning.TrainingSnapshot{}, fmt.Errorf("%s: %w", path, err)
 	}
-	b = nil
+	return snapshot, nil
+}
+
+func runLean(s settings, loadPath, benchPath, machine string, prune float64) error {
+	ctx := context.Background()
+	snapshot, err := readSnapshot(loadPath)
+	if err != nil {
+		return err
+	}
 	path := filepath.Join(s.DataDir, "test.seq")
 	width, classes, err := seqShape(path)
 	if err != nil {
