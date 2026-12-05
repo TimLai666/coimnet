@@ -85,6 +85,12 @@
 
 `seqkmnist --wiring tile8` 更進一步：每 8 顆對齊的相鄰節點共用同一組窗口，邊就排成一塊塊 8×8 的小矩陣。`Infer32` 把這種小矩陣存成一塊，一個來源讀一次就同時乘給 8 顆節點（`tileDotSSE`，同樣與 Go 迴圈逐位元相同）。雲端同形狀的核心 benchmark 在背景有訓練時量到 block8 0.44 ms、tile8 0.24–0.34 ms，tile8 用同樣設定訓練：val .9393、test .9417，比隨機接線低約 0.3 個百分點（只有 1 個種子）。端對端單筆延遲：隨機 0.83 ms、block8 0.52 ms、tile8 0.38 ms。之後 `FastPredictor` 的輸入投影和讀出改用 SSE（`axpy32`，與 Go 迴圈逐位元相同），tile8 再降到 0.28 ms，比隨機接線快約 3 倍。
 
+## 部署時的記憶體量法（2026-12-05）
+
+ubuntu-1 上 tile8 語音模型的記憶體峰值是 361 MB，ONNX Runtime 的 GRU 只有 131 MB。差距大多不在模型本身：`--load` 會把整個測試集讀成 float64（4,890 筆 × 98 幀 × 40 值，約 153 MB），還會建一份訓練用的 float64 模型去評分，Go 的垃圾回收又會讓記憶體長到存活資料的大約兩倍。對手的 `scripts/kws/latency.py` 只把測試集存成 float32。
+
+`seqkmnist --lean`（搭配 `--seq --load --fast-predict --bench`）改成部署時的做法：解開存檔後只編出 float32 的 `FastPredictor`，測試集存成一整塊 float32，用 `FastPredictor.Predict32` 直接吃 float32 輸入來評分和計時，不建訓練用的模型。雲端同一個 tile8 存檔：記憶體峰值 353 MB → 169 MB，準確率 .9417 與延遲都和原本的路徑相同。`scripts/kws/race.sh` 的延遲階段改用 `--lean`。
+
 ## KMNIST 部署後邊用邊學對決（2026-10-18）
 
 雲端 VM 單執行緒，3 個初始值。新類別情境（預先訓練只看 5 類）中，CoImNet 逐筆梯度更新學完後測試 57.9%，PyTorch MLP 逐筆 SGD 52.5%；圖片反相情境 PyTorch 略好（反相測試 16.0% 對 13.3%）。CoImNet 局部可塑性兩個情境都沒有幫助。消融顯示新類別的差距主要來自有效學習率，兩邊各自挑過學習率後打平（54.7% 對 54.9%）。每次更新 CoImNet 約 3.8 ms、PyTorch 約 0.6 ms；`learning.Individual` 路徑的預測 2.9 ms。證據與重跑命令見 [online-kmnist-20261018](../evidence/online-kmnist-20261018/README.md)。
