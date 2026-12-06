@@ -40,6 +40,12 @@ type Infer32 struct {
 	tsrc   []int32
 	tw     []float32
 	tsum   []float32
+	// diag holds each node's self-loop weight (zero for none), or is nil
+	// when no node has one. vector is set when tiles and diag are all
+	// there is, so accumulate finishes with one vector pass instead of a
+	// per-node loop (seqkmnist --wiring tile8 --self-loops).
+	diag   []float32
+	vector bool
 	bias   []float32
 	gain   []float32
 	gbias  []float32
@@ -115,6 +121,10 @@ func (m *Continuous) CompileInfer32(p Parameters) (*Infer32, error) {
 	}
 	f.packBlocks()
 	f.packTiles()
+	f.packDiagonal()
+	if f.vector = len(f.edge) == 0 && len(f.bsrc) == 0; f.vector && f.diag == nil {
+		f.diag = make([]float32, n)
+	}
 	for i := range n {
 		tau := math.Exp(p.LogTau[i])
 		if !finite(tau) || tau <= 0 {
@@ -233,9 +243,40 @@ func (f *Infer32) packTiles() {
 	f.bstart, f.bsrc, f.bw = bstart, bsrc, bw
 }
 
+// packDiagonal moves each node's first self-loop left among its single edges
+// (one not already packed into a block or tile) into diag.
+func (f *Infer32) packDiagonal() {
+	diag := make([]float32, f.n)
+	kept := f.edge[:0:0]
+	start := make([]int32, f.n+1)
+	found := false
+	for i := range f.n {
+		taken := false
+		for _, e := range f.edge[f.start[i]:f.start[i+1]] {
+			if !taken && int(e>>32) == i {
+				diag[i], taken, found = math.Float32frombits(uint32(e)), true, true
+				continue
+			}
+			kept = append(kept, e)
+		}
+		start[i+1] = int32(len(kept))
+	}
+	if found {
+		f.diag, f.edge, f.start = diag, kept, start
+	}
+}
+
 // Edges is the number of edges Infer32 sums, those with a nonzero float32
 // weight.
-func (f *Infer32) Edges() int { return len(f.edge) + len(f.bw) + len(f.tw) }
+func (f *Infer32) Edges() int {
+	d := 0
+	for _, w := range f.diag {
+		if w != 0 {
+			d++
+		}
+	}
+	return len(f.edge) + len(f.bw) + len(f.tw) + d
+}
 
 // Nodes is the core width every input row and the initial voltage must have.
 func (f *Infer32) Nodes() int { return f.n }
@@ -301,6 +342,10 @@ func (f *Infer32) accumulate(in []float32) {
 			*out = [8]float32{}
 		}
 	}
+	if f.vector {
+		diagAdd(drive, in, f.diag, row, tsum)
+		return
+	}
 	for i := range drive {
 		lo, hi := f.start[i], f.start[i+1]
 		es := edge[lo:hi:hi]
@@ -320,7 +365,18 @@ func (f *Infer32) accumulate(in []float32) {
 		if b0, b1 := f.bstart[i], f.bstart[i+1]; b1 > b0 {
 			sum += blockDot(f.bw[8*b0:8*b1], f.bsrc[b0:b1], row)
 		}
+		if f.diag != nil {
+			sum += f.diag[i] * row[i]
+		}
 		drive[i] = in[i] + (sum + tsum[i])
+	}
+}
+
+// diagAddGo sets drive[i] to in[i] + (w[i]*row[i] + tsum[i]).
+func diagAddGo(drive, in, w, row, tsum []float32) {
+	in, w, row, tsum = in[:len(drive)], w[:len(drive)], row[:len(drive)], tsum[:len(drive)]
+	for i := range drive {
+		drive[i] = in[i] + (w[i]*row[i] + tsum[i])
 	}
 }
 
@@ -483,19 +539,22 @@ func (f *Infer32) stepSigmoid() int {
 	if gstate != nil {
 		gstate = gstate[:n]
 	}
-	start := 0
+	start, nonfinite := 0, 0
 	if haveSSEStep && gstate == nil && !f.noSIMD && n >= 4 {
 		start = n &^ 3
 		soft := 1
 		if f.tanh {
 			soft = 0
 		}
-		stepSigmoidSSE(&drive[0], &v[0], &y[0], &bias[0], &gain[0], &gb[0], &alpha[0], &sseTable, start, soft)
+		nonfinite = stepSigmoidSSE(&drive[0], &v[0], &y[0], &bias[0], &gain[0], &gb[0], &alpha[0], &sseTable, start, soft)
 	}
 	bad := -1
-	for i := range start {
-		if nv := v[i]; bad < 0 && nv-nv != 0 {
-			bad = i
+	if nonfinite != 0 {
+		for i := range start {
+			if nv := v[i]; nv-nv != 0 {
+				bad = i
+				break
+			}
 		}
 	}
 	for i := start; i < n; i++ {

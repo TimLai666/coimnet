@@ -4,6 +4,7 @@ import (
 	"context"
 	"math"
 	"math/rand/v2"
+	"strings"
 	"testing"
 )
 
@@ -376,8 +377,112 @@ func TestTileDotMatchesGoExactly(t *testing.T) {
 	}
 }
 
+// newInfer32TileSelfCase is newInfer32WindowCase with shared windows only and
+// a self-loop on every node that does not already read itself through its
+// group's own window, as seqkmnist --wiring tile8 --self-loops builds it.
+func newInfer32TileSelfCase(tb testing.TB, nodes, windows, steps int) infer32Case {
+	k := newInfer32WindowCase(tb, nodes, windows, 0, steps, true)
+	c := k.m.config
+	sources, targets := append([]int(nil), c.Sources...), append([]int(nil), c.Targets...)
+	has := map[[2]int]bool{}
+	for e := range sources {
+		has[[2]int{sources[e], targets[e]}] = true
+	}
+	for i := range nodes {
+		if !has[[2]int{i, i}] {
+			sources, targets = append(sources, i), append(targets, i)
+		}
+	}
+	m, err := NewContinuous(Config{Nodes: nodes, DT: 1, Activation: c.Activation, Gate: c.Gate, Sources: sources, Targets: targets})
+	if err != nil {
+		tb.Fatal(err)
+	}
+	k.m = m
+	rnd := rand.New(rand.NewPCG(13, 14))
+	for len(k.p.Weights) < len(sources) {
+		k.p.Weights = append(k.p.Weights, rnd.NormFloat64()*.2)
+	}
+	return k
+}
+
+func TestInfer32SelfLoopsBesideTilesMatchInfer(t *testing.T) {
+	const nodes = 200
+	k := newInfer32TileSelfCase(t, nodes, 5, 30)
+	ctx := context.Background()
+	want, err := k.m.InferLast(ctx, k.p, make([]float64, nodes), k.inputs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f, err := k.m.CompileInfer32(k.p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !f.vector || len(f.tsrc) != 5*nodes/8 || f.Edges() != len(k.p.Weights) {
+		t.Fatalf("vector %v, %d tiles of %d, Edges %d of %d", f.vector, len(f.tsrc), 5*nodes/8, f.Edges(), len(k.p.Weights))
+	}
+	got, err := f.InferLast(ctx, make([]float32, nodes), k.inputs3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	worst := 0.0
+	for i := range want {
+		worst = math.Max(worst, math.Abs(want[i]-float64(got[i])))
+	}
+	if worst > 1e-4 {
+		t.Fatalf("max |float32 - float64| = %g, want <= 1e-4", worst)
+	}
+}
+
+func TestDiagAddMatchesGoExactly(t *testing.T) {
+	rnd := rand.New(rand.NewPCG(15, 16))
+	for n := range 19 {
+		vec := func() []float32 {
+			v := make([]float32, n)
+			for i := range v {
+				v[i] = float32(rnd.NormFloat64())
+			}
+			return v
+		}
+		in, w, row, tsum := vec(), vec(), vec(), vec()
+		got, want := make([]float32, n), make([]float32, n)
+		diagAdd(got, in, w, row, tsum)
+		diagAddGo(want, in, w, row, tsum)
+		for i := range got {
+			if math.Float32bits(got[i]) != math.Float32bits(want[i]) {
+				t.Fatalf("n %d, node %d: %v, Go loop %v", n, i, got[i], want[i])
+			}
+		}
+	}
+}
+
+// BenchmarkInfer32SpeechTile8Self is the kws5 shape: 416 nodes, six shared
+// windows per group (in-degree 48) and a self-loop on every node.
+func BenchmarkInfer32SpeechTile8Self(b *testing.B) {
+	benchInfer32(b, newInfer32TileSelfCase(b, 416, 6, 49))
+}
+
 // BenchmarkInfer32SpeechTile8 is BenchmarkInfer32SpeechBlock8 with every
 // aligned group of eight nodes sharing its windows.
 func BenchmarkInfer32SpeechTile8(b *testing.B) {
 	benchInfer32(b, newInfer32WindowCase(b, 416, 7, 0, 49, true))
+}
+
+func TestInfer32StepReportsTheFirstNonFiniteNeuron(t *testing.T) {
+	const nodes = 64
+	k := newInfer32TileSelfCase(t, nodes, 3, 2)
+	for _, noSIMD := range []bool{false, true} {
+		f, err := k.m.CompileInfer32(k.p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		f.noSIMD = noSIMD
+		f.bias[5], f.bias[9] = float32(math.Inf(1)), float32(math.Inf(1))
+		if err := f.Reset(make([]float32, nodes)); err != nil {
+			t.Fatal(err)
+		}
+		err = f.Step(k.inputs3[0])
+		if err == nil || !strings.Contains(err.Error(), "neuron 5") {
+			t.Fatalf("noSIMD %v: Step error %v, want neuron 5", noSIMD, err)
+		}
+	}
 }

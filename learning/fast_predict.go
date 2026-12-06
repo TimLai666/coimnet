@@ -31,6 +31,9 @@ type FastPredictor struct {
 	width                int
 	core                 *dynamics.Infer32
 	enc, row, initial, h []float32
+	// xs holds one input row (or the readout nodes' outputs) as float32 for
+	// gemv32.
+	xs []float32
 }
 
 // CompileFastPredict packs p for FastPredictor. It refuses networks that the
@@ -91,6 +94,7 @@ func (n *Network) CompileFastPredictPruned(p Parameters, drop float64) (*FastPre
 		inputNodes: append([]int(nil), n.config.InputNodes...), readoutNodes: append([]int(nil), n.config.ReadoutNodes...),
 		encoder: encoder, readout: readout, width: width, core: f,
 		enc: make([]float32, width), row: make([]float32, nodes), initial: make([]float32, nodes), h: make([]float32, n.config.OutputSize),
+		xs: make([]float32, max(n.config.InputSize, len(n.config.ReadoutNodes))),
 	}, nil
 }
 
@@ -162,9 +166,11 @@ func fastPredict[T float32 | float64](fp *FastPredictor, ctx context.Context, in
 	for t, r := range input {
 		// enc = x_t · encoder, summed over the inputs in order.
 		clear(enc)
+		xs := fp.xs[:len(r)]
 		for i, v := range r {
-			axpy32(enc, fp.encoder[i*width:(i+1)*width], float32(v))
+			xs[i] = float32(v)
 		}
+		gemv32(enc, fp.encoder, xs, width)
 		in := enc
 		if fp.inputNodes != nil {
 			in = fp.row
@@ -183,10 +189,11 @@ func fastPredict[T float32 | float64](fp *FastPredictor, ctx context.Context, in
 	}
 	y, out, h := fp.core.Output(), fp.outputSize, fp.h
 	clear(h)
+	ys := fp.xs[:len(fp.readoutNodes)]
 	for r, id := range fp.readoutNodes {
-		yr := y[id]
-		axpy32(h, fp.readout[r*out:(r+1)*out], yr)
+		ys[r] = y[id]
 	}
+	gemv32(h, fp.readout, ys, out)
 	logits := make([]float64, out)
 	for i, v := range h {
 		if !finite(float64(v)) {

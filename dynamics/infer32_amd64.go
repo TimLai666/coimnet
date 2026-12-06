@@ -7,10 +7,11 @@ import "math"
 // nonzero selects the softsign activation over tanh.
 // n is a multiple of 4 and every pointer addresses at least n values. It
 // performs the same float32 operations in the same order as the Go loop, so
-// the results are bit-identical.
+// the results are bit-identical. It returns nonzero if any new voltage is
+// not finite.
 //
 //go:noescape
-func stepSigmoidSSE(drive, v, y, bias, gain, gb, alpha *float32, k *[sseConstants][4]uint32, n, softsign int)
+func stepSigmoidSSE(drive, v, y, bias, gain, gb, alpha *float32, k *[sseConstants][4]uint32, n, softsign int) int
 
 const haveSSEStep = true
 
@@ -64,4 +65,21 @@ func tileDot(w []float32, src []int32, row []float32, out *[8]float32) {
 		}
 	}
 	tileDotSSE(&w[0], &src[0], &row[0], len(src), out)
+}
+
+// diagAddSSE is diagAddGo four nodes at a time with SSE, in the same
+// operation order, so the result is bit-identical.
+//
+//go:noescape
+func diagAddSSE(drive, in, w, row, tsum *float32, n int)
+
+func diagAdd(drive, in, w, row, tsum []float32) {
+	n := len(drive)
+	if n == 0 {
+		return
+	}
+	if len(in) < n || len(w) < n || len(row) < n || len(tsum) < n {
+		panic("dynamics: diagAdd operand shorter than drive")
+	}
+	diagAddSSE(&drive[0], &in[0], &w[0], &row[0], &tsum[0], n)
 }
