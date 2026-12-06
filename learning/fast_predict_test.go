@@ -304,3 +304,33 @@ func TestPredict32MatchesPredict(t *testing.T) {
 		t.Fatal("Predict32 accepted a non-finite input of the wrong width")
 	}
 }
+
+func TestGemv32MatchesAxpyRowsExactly(t *testing.T) {
+	rnd := rand.New(rand.NewPCG(13, 14))
+	for _, shape := range [][3]int{{1, 1, 1}, {3, 4, 4}, {5, 10, 10}, {80, 77, 77}, {7, 19, 23}, {208, 10, 10}, {2, 33, 40}} {
+		rows, n, stride := shape[0], shape[1], shape[2]
+		w, x := make([]float32, rows*stride), make([]float32, rows)
+		for i := range w {
+			w[i] = float32(rnd.NormFloat64())
+		}
+		for i := range x {
+			x[i] = float32(rnd.NormFloat64())
+		}
+		got, want := make([]float32, n), make([]float32, n)
+		for j := range got {
+			got[j] = float32(rnd.NormFloat64())
+			want[j] = got[j]
+		}
+		gemv32(got, w, x, stride)
+		for i, a := range x {
+			for j := range want {
+				want[j] += a * w[i*stride+j]
+			}
+		}
+		for j := range got {
+			if math.Float32bits(got[j]) != math.Float32bits(want[j]) {
+				t.Fatalf("shape %v, output %d: %v, Go loop %v", shape, j, got[j], want[j])
+			}
+		}
+	}
+}
