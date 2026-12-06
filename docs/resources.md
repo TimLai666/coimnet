@@ -91,6 +91,10 @@ ubuntu-1 上 tile8 語音模型的記憶體峰值是 361 MB，ONNX Runtime 的 G
 
 `seqkmnist --lean`（搭配 `--seq --load --fast-predict --bench`）改成部署時的做法：解開存檔後只編出 float32 的 `FastPredictor`，測試集存成一整塊 float32，用 `FastPredictor.Predict32` 直接吃 float32 輸入來評分和計時，不建訓練用的模型。雲端同一個 tile8 存檔：記憶體峰值 353 MB → 169 MB，準確率 .9417 與延遲都和原本的路徑相同。`scripts/kws/race.sh` 的延遲階段改用 `--lean`。
 
+## 自迴路改成一次向量加（2026-12-06）
+
+tile8 模型開了 `--self-loops`，每顆節點除了 8×8 方塊之外，還剩一條連回自己的邊。這條邊讓 `Infer32` 每一步都得逐顆節點跑一次通用的單邊迴圈，剖析顯示這段迴圈約佔預測時間的 25%。`CompileInfer32` 現在把方塊和區塊打包完之後剩下的自迴路收進一個逐節點的權重向量；如果剩下的就只有自迴路，每一步用一次 SSE 向量加（輸入 + 自迴路 × 輸出 + 方塊總和）收尾，不再逐顆跑迴圈。向量加和 Go 迴圈的結果逐位元相同。雲端同一個 tile8 存檔交錯量 3 輪：0.33–0.34 ms → 0.24–0.28 ms，準確率 .9417 不變。
+
 ## KMNIST 部署後邊用邊學對決（2026-10-18）
 
 雲端 VM 單執行緒，3 個初始值。新類別情境（預先訓練只看 5 類）中，CoImNet 逐筆梯度更新學完後測試 57.9%，PyTorch MLP 逐筆 SGD 52.5%；圖片反相情境 PyTorch 略好（反相測試 16.0% 對 13.3%）。CoImNet 局部可塑性兩個情境都沒有幫助。消融顯示新類別的差距主要來自有效學習率，兩邊各自挑過學習率後打平（54.7% 對 54.9%）。每次更新 CoImNet 約 3.8 ms、PyTorch 約 0.6 ms；`learning.Individual` 路徑的預測 2.9 ms。證據與重跑命令見 [online-kmnist-20261018](../evidence/online-kmnist-20261018/README.md)。
