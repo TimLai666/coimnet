@@ -7,10 +7,11 @@ import "math"
 // nonzero selects the softsign activation over tanh.
 // n is a multiple of 4 and every pointer addresses at least n values. It
 // performs the same float32 operations in the same order as the Go loop, so
-// the results are bit-identical.
+// the results are bit-identical. It returns nonzero if any new voltage is
+// not finite.
 //
 //go:noescape
-func stepSigmoidSSE(drive, v, y, bias, gain, gb, alpha *float32, k *[sseConstants][4]uint32, n, softsign int)
+func stepSigmoidSSE(drive, v, y, bias, gain, gb, alpha *float32, k *[sseConstants][4]uint32, n, softsign int) int
 
 const haveSSEStep = true
 

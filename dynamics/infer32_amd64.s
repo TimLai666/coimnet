@@ -1,8 +1,10 @@
 #include "textflag.h"
 
-// func stepSigmoidSSE(drive, v, y, bias, gain, gb, alpha *float32, k *[29][4]uint32, n, softsign int)
+// func stepSigmoidSSE(drive, v, y, bias, gain, gb, alpha *float32, k *[29][4]uint32, n, softsign int) (nonfinite int)
 // Each line mirrors one float32 operation of stepSigmoid, in its order.
-TEXT ·stepSigmoidSSE(SB), NOSPLIT, $0-80
+// BX collects, as a MOVMSKPS mask, the lanes whose new voltage is NaN or
+// infinite (nv-nv unordered).
+TEXT ·stepSigmoidSSE(SB), NOSPLIT, $0-88
 	MOVQ drive+0(FP), DI
 	MOVQ v+8(FP), R8
 	MOVQ y+16(FP), R9
@@ -15,6 +17,7 @@ TEXT ·stepSigmoidSSE(SB), NOSPLIT, $0-80
 	MOVQ softsign+72(FP), R14
 	SHLQ $2, DX
 	XORQ SI, SI
+	XORQ BX, BX
 	CMPQ SI, DX
 	JGE done
 loop:
@@ -109,6 +112,12 @@ loop:
 	MULPS X14, X2
 	ADDPS X2, X1
 	MOVUPS X1, (R8)(SI*1)
+	// BX |= lanes where nv-nv is unordered (nv not finite)
+	MOVAPS X1, X3
+	SUBPS X1, X3
+	CMPPS X3, X3, 3
+	MOVMSKPS X3, AX
+	ORQ AX, BX
 	TESTQ R14, R14
 	JNZ softsign
 	// tanh: x = max(min(nv, clamp), -clamp)
@@ -165,6 +174,7 @@ next:
 	CMPQ SI, DX
 	JLT loop
 done:
+	MOVQ BX, ret+80(FP)
 	RET
 softsign:
 	// y = nv / (1 + |nv|)

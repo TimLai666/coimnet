@@ -539,19 +539,22 @@ func (f *Infer32) stepSigmoid() int {
 	if gstate != nil {
 		gstate = gstate[:n]
 	}
-	start := 0
+	start, nonfinite := 0, 0
 	if haveSSEStep && gstate == nil && !f.noSIMD && n >= 4 {
 		start = n &^ 3
 		soft := 1
 		if f.tanh {
 			soft = 0
 		}
-		stepSigmoidSSE(&drive[0], &v[0], &y[0], &bias[0], &gain[0], &gb[0], &alpha[0], &sseTable, start, soft)
+		nonfinite = stepSigmoidSSE(&drive[0], &v[0], &y[0], &bias[0], &gain[0], &gb[0], &alpha[0], &sseTable, start, soft)
 	}
 	bad := -1
-	for i := range start {
-		if nv := v[i]; bad < 0 && nv-nv != 0 {
-			bad = i
+	if nonfinite != 0 {
+		for i := range start {
+			if nv := v[i]; nv-nv != 0 {
+				bad = i
+				break
+			}
 		}
 	}
 	for i := start; i < n; i++ {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"math"
 	"math/rand/v2"
+	"strings"
 	"testing"
 )
 
@@ -464,4 +465,24 @@ func BenchmarkInfer32SpeechTile8Self(b *testing.B) {
 // aligned group of eight nodes sharing its windows.
 func BenchmarkInfer32SpeechTile8(b *testing.B) {
 	benchInfer32(b, newInfer32WindowCase(b, 416, 7, 0, 49, true))
+}
+
+func TestInfer32StepReportsTheFirstNonFiniteNeuron(t *testing.T) {
+	const nodes = 64
+	k := newInfer32TileSelfCase(t, nodes, 3, 2)
+	for _, noSIMD := range []bool{false, true} {
+		f, err := k.m.CompileInfer32(k.p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		f.noSIMD = noSIMD
+		f.bias[5], f.bias[9] = float32(math.Inf(1)), float32(math.Inf(1))
+		if err := f.Reset(make([]float32, nodes)); err != nil {
+			t.Fatal(err)
+		}
+		err = f.Step(k.inputs3[0])
+		if err == nil || !strings.Contains(err.Error(), "neuron 5") {
+			t.Fatalf("noSIMD %v: Step error %v, want neuron 5", noSIMD, err)
+		}
+	}
 }
