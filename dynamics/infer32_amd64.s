@@ -227,107 +227,95 @@ sum:
 	RET
 
 // func tileDotSSE(w *float32, src *int32, row *float32, tiles int, out *[8]float32)
-// For each tile and each of its eight sources j in order, broadcast row[src+j]
-// and add it times the weights of nodes 0-3 (X0) and 4-7 (X1), as tileDotGo.
+// For each tile, load its eight sources into X6/X7 and, for each source j in
+// order, broadcast it with PSHUFD and add it times the weights of nodes 0-3
+// (X0) and 4-7 (X1), as tileDotGo.
 TEXT ·tileDotSSE(SB), NOSPLIT, $0-40
-	MOVQ w+0(FP), DI
-	MOVQ src+8(FP), SI
-	MOVQ row+16(FP), R8
-	MOVQ tiles+24(FP), CX
-	MOVQ out+32(FP), R9
+	MOVQ  w+0(FP), DI
+	MOVQ  src+8(FP), SI
+	MOVQ  row+16(FP), R8
+	MOVQ  tiles+24(FP), CX
+	MOVQ  out+32(FP), R9
 	XORPS X0, X0
 	XORPS X1, X1
 	TESTQ CX, CX
-	JLE tdone
+	JLE   tdone
+
 tile:
 	MOVLQSX (SI), AX
-	LEAQ (R8)(AX*4), R10
-	// source j=0: X2 = row[src+0] in every lane
-	MOVSS 0(R10), X2
-	SHUFPS $0, X2, X2
-	MOVAPS X2, X3
-	MOVUPS 0(DI), X4
-	MOVUPS 16(DI), X5
-	MULPS X4, X2
-	MULPS X5, X3
-	ADDPS X2, X0
-	ADDPS X3, X1
-	// source j=1: X2 = row[src+1] in every lane
-	MOVSS 4(R10), X2
-	SHUFPS $0, X2, X2
-	MOVAPS X2, X3
-	MOVUPS 32(DI), X4
-	MOVUPS 48(DI), X5
-	MULPS X4, X2
-	MULPS X5, X3
-	ADDPS X2, X0
-	ADDPS X3, X1
-	// source j=2: X2 = row[src+2] in every lane
-	MOVSS 8(R10), X2
-	SHUFPS $0, X2, X2
-	MOVAPS X2, X3
-	MOVUPS 64(DI), X4
-	MOVUPS 80(DI), X5
-	MULPS X4, X2
-	MULPS X5, X3
-	ADDPS X2, X0
-	ADDPS X3, X1
-	// source j=3: X2 = row[src+3] in every lane
-	MOVSS 12(R10), X2
-	SHUFPS $0, X2, X2
-	MOVAPS X2, X3
-	MOVUPS 96(DI), X4
-	MOVUPS 112(DI), X5
-	MULPS X4, X2
-	MULPS X5, X3
-	ADDPS X2, X0
-	ADDPS X3, X1
-	// source j=4: X2 = row[src+4] in every lane
-	MOVSS 16(R10), X2
-	SHUFPS $0, X2, X2
-	MOVAPS X2, X3
-	MOVUPS 128(DI), X4
-	MOVUPS 144(DI), X5
-	MULPS X4, X2
-	MULPS X5, X3
-	ADDPS X2, X0
-	ADDPS X3, X1
-	// source j=5: X2 = row[src+5] in every lane
-	MOVSS 20(R10), X2
-	SHUFPS $0, X2, X2
-	MOVAPS X2, X3
-	MOVUPS 160(DI), X4
-	MOVUPS 176(DI), X5
-	MULPS X4, X2
-	MULPS X5, X3
-	ADDPS X2, X0
-	ADDPS X3, X1
-	// source j=6: X2 = row[src+6] in every lane
-	MOVSS 24(R10), X2
-	SHUFPS $0, X2, X2
-	MOVAPS X2, X3
-	MOVUPS 192(DI), X4
-	MOVUPS 208(DI), X5
-	MULPS X4, X2
-	MULPS X5, X3
-	ADDPS X2, X0
-	ADDPS X3, X1
-	// source j=7: X2 = row[src+7] in every lane
-	MOVSS 28(R10), X2
-	SHUFPS $0, X2, X2
-	MOVAPS X2, X3
-	MOVUPS 224(DI), X4
-	MOVUPS 240(DI), X5
-	MULPS X4, X2
-	MULPS X5, X3
-	ADDPS X2, X0
-	ADDPS X3, X1
-	ADDQ $256, DI
-	ADDQ $4, SI
-	DECQ CX
-	JNZ tile
+	MOVUPS  0(R8)(AX*4), X6
+	MOVUPS  16(R8)(AX*4), X7
+	PSHUFD  $0, X6, X2
+	PSHUFD  $0, X6, X3
+	MOVUPS  0(DI), X4
+	MOVUPS  16(DI), X5
+	MULPS   X4, X2
+	MULPS   X5, X3
+	ADDPS   X2, X0
+	ADDPS   X3, X1
+	PSHUFD  $85, X6, X2
+	PSHUFD  $85, X6, X3
+	MOVUPS  32(DI), X4
+	MOVUPS  48(DI), X5
+	MULPS   X4, X2
+	MULPS   X5, X3
+	ADDPS   X2, X0
+	ADDPS   X3, X1
+	PSHUFD  $170, X6, X2
+	PSHUFD  $170, X6, X3
+	MOVUPS  64(DI), X4
+	MOVUPS  80(DI), X5
+	MULPS   X4, X2
+	MULPS   X5, X3
+	ADDPS   X2, X0
+	ADDPS   X3, X1
+	PSHUFD  $255, X6, X2
+	PSHUFD  $255, X6, X3
+	MOVUPS  96(DI), X4
+	MOVUPS  112(DI), X5
+	MULPS   X4, X2
+	MULPS   X5, X3
+	ADDPS   X2, X0
+	ADDPS   X3, X1
+	PSHUFD  $0, X7, X2
+	PSHUFD  $0, X7, X3
+	MOVUPS  128(DI), X4
+	MOVUPS  144(DI), X5
+	MULPS   X4, X2
+	MULPS   X5, X3
+	ADDPS   X2, X0
+	ADDPS   X3, X1
+	PSHUFD  $85, X7, X2
+	PSHUFD  $85, X7, X3
+	MOVUPS  160(DI), X4
+	MOVUPS  176(DI), X5
+	MULPS   X4, X2
+	MULPS   X5, X3
+	ADDPS   X2, X0
+	ADDPS   X3, X1
+	PSHUFD  $170, X7, X2
+	PSHUFD  $170, X7, X3
+	MOVUPS  192(DI), X4
+	MOVUPS  208(DI), X5
+	MULPS   X4, X2
+	MULPS   X5, X3
+	ADDPS   X2, X0
+	ADDPS   X3, X1
+	PSHUFD  $255, X7, X2
+	PSHUFD  $255, X7, X3
+	MOVUPS  224(DI), X4
+	MOVUPS  240(DI), X5
+	MULPS   X4, X2
+	MULPS   X5, X3
+	ADDPS   X2, X0
+	ADDPS   X3, X1
+	ADDQ    $256, DI
+	ADDQ    $4, SI
+	DECQ    CX
+	JNZ     tile
+
 tdone:
-	MOVUPS X0, (R9)
+	MOVUPS X0, 0(R9)
 	MOVUPS X1, 16(R9)
 	RET
 
